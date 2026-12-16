@@ -7,6 +7,7 @@
 #include <linux/slab.h>
 // #include <asm/io.h>
 #include "hvisor.h"
+#include "artism_layout.h"
 #include "zone_config.h"
 #include <asm/cacheflush.h>
 #include <linux/gfp.h>
@@ -1037,20 +1038,22 @@ static int hvisor_map(struct file *filp, struct vm_area_struct *vma) {
         //     reserved memory\n"); return -EFAULT;
         // }
         
-        // HyperAMP shared memory regions: use uncached mapping
-        // TX Queue: 0xDE000000, RX Queue: 0xDE001000, Data Region: 0xDE002000
         unsigned long phys_addr = vma->vm_pgoff << PAGE_SHIFT;
-        
-        // HyperAMP shared memory region (0xDE000000 - 0xDE402000, ~4MB)
-        if (phys_addr >= 0xDE000000UL && phys_addr < 0xDE500000UL) {
+        /*
+         * ARTISM shares Normal RAM with FreeRTOS. On arm64 pgprot_noncached()
+         * selects Device-nGnRnE, which breaks coherency with the cached peer.
+         * Match the full mapping: legacy HyperAMP overlaps its first two pages.
+         */
+        bool artism_ram = IS_ENABLED(CONFIG_ARM64) &&
+                          phys_addr == ARTISM_SHM_BASE_PADDR &&
+                          size == ARTISM_TOTAL_SIZE;
+
+        if (!artism_ram && phys_addr >= 0xDE000000UL &&
+            phys_addr < 0xDE500000UL) {
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
-            pr_info("HyperAMP shared memory mapped at PA %#lx with uncached protection (size: %#lx)\n", 
+            pr_info("HyperAMP shared memory mapped at PA %#lx with uncached protection (size: %#lx)\n",
                     phys_addr, size);
-            pr_info("  vm_page_prot pgprot value: %#lx (should have non-cacheable bits set)\n",
-                    pgprot_val(vma->vm_page_prot));
-        }
-        // HyperAMP MMIO control region: 0x6e410000
-        else if (phys_addr == 0x6e410000UL) {
+        } else if (phys_addr == 0x6e410000UL) {
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
             pr_info("HyperAMP MMIO control region mapped at PA %#lx with uncached protection\n", phys_addr);
         }

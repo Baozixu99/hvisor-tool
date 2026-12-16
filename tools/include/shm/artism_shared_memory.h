@@ -2,12 +2,12 @@
 #define _ARTISM_SHARED_MEMORY_H_
 
 #include <stdint.h>
+#include "artism_layout.h"
 #include "spinlock.h"
 
 // ============================================================================
 // ARTISM Memory Constants (Frozen Architecture - 4 Queues = 4 Semantics)
 // ============================================================================
-#define ARTISM_TOTAL_SIZE       0x100000    // 1MB Total (Aligned with RTISM)
 #define ARTISM_BLOCK_SIZE       4096        // 4KB per Block
 #define ARTISM_TOTAL_BLOCKS     240         // 960KB Data (Fits in 1MB total with Meta)
 
@@ -26,10 +26,6 @@
 #define ARTISM_DYNAMIC_BLOCKS   120         // 240 - 120 = 120 blocks
 #define ARTISM_DYNAMIC_START_ID 120         // Dynamic blocks are IDs 120-239
 #define ARTISM_BITMAP_WORDS     1           // 64 bits / 64 bits = 1 word
-
-// Base Address (Partitioned from RTISM/HyperAMP region)
-// We use the same base, assuming ARTISM replaces RTISM in usage
-#define ARTISM_SHM_BASE_PADDR   0xDE400000UL 
 
 // Traffic Types for Semantic Mapping
 #define ARTISM_TRAFFIC_RT       0  // Real-Time (Overwrite)
