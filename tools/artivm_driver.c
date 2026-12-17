@@ -102,7 +102,7 @@ int artivm_init(void) {
         return -1;
     }
 
-    // Map 64KB Shared Memory using /dev/hvisor
+    // Map shared memory using /dev/hvisor
     g_artivm_shm = (ArtivmSharedLayout *)mmap(NULL, ARTIVM_TOTAL_SIZE,
                                               PROT_READ | PROT_WRITE, MAP_SHARED, 
                                               hvisor_fd, ARTIVM_SHM_BASE_PADDR);
@@ -141,10 +141,7 @@ int artivm_init(void) {
     __asm__ volatile("dmb sy" ::: "memory");
     printf("[ARTIVM] MMIO warmup done\n");
 
-    // Initialize Metadata
-    // FIX: Do NOT memset here! FreeRTOS initializes this on boot.
-    // If we clear it, we lose all stats for 'logc'.
-    // memset(g_meta, 0, sizeof(ArtivmMeta));
+    // Metadata is cleared before starting the guest. Preserve it across client calls.
     
     // Debug: Print structure layout info
     printf("[ARTIVM] g_meta=%p, sizeof(ArtivmMeta)=%lu\n", (void*)g_meta, sizeof(ArtivmMeta));
@@ -341,6 +338,36 @@ static inline void artivm_check_enqueue_result(int ret, int prio, const char *ca
     // Note: -1 (drop) is expected for HT/BE under load, no warning needed
 }
 
+// The client is the only producer and has stopped publishing for this phase.
+// FreeRTOS returns borrowed blocks before advancing tail. Never clear live
+// cursors or bitmap bits to force an empty queue.
+static int artivm_drain_queues(void) {
+    uint64_t start = get_cntpct();
+    uint64_t timeout = get_cntfrq();  // one second
+    for (int i = 0; i < ARTIVM_NUM_QUEUES; ++i) {
+        ArtivmQueueHeader *q = &g_meta->queues[i].info;
+        uint16_t head = q->head;
+        while (__atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) != head) {
+            if (get_cntpct() - start >= timeout) {
+                fprintf(stderr, "[ARTIVM] Q%d drain timeout (head=%u tail=%u)\n",
+                        i, head, q->tail);
+                return -1;
+            }
+            __asm__ volatile("dmb sy" ::: "memory");
+            g_mmio_ctrl->ipi_trigger = (1U << 16) | 1U;
+            usleep(100);
+        }
+    }
+
+    for (int w = 0; w < ARTIVM_BITMAP_WORDS; ++w) {
+        if (__atomic_load_n(&g_meta->dynamic_bitmap[w], __ATOMIC_ACQUIRE)) {
+            fprintf(stderr, "[ARTIVM] Empty queues with outstanding dynamic blocks\n");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     if (artivm_init() != 0) return -1;
     
@@ -371,17 +398,10 @@ int main(int argc, char *argv[]) {
         printf("Note: RT/HR use Layer 1 (absolute priority), HT/BE use Layer 2 (WRR).\n");
         printf("Method: Keep HT and BE queues full during the test.\n\n");
         
-        // 0. Reset queue states and dynamic pool
-        printf("[Linux] Resetting queues and dynamic pool...\n");
+        if (artivm_drain_queues()) return 1;
         for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
-            g_meta->queues[i].info.head = 0;
-            g_meta->queues[i].info.tail = 0;
             g_meta->stats.rx_count[i] = 0;
-            __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
-        }
-        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
-            g_meta->dynamic_bitmap[w] = 0;
         }
         __asm__ volatile("dsb sy" ::: "memory");
         
@@ -1166,14 +1186,8 @@ int main(int argc, char *argv[]) {
         
         const char *conditions[] = {"isolated", "with_ht", "with_ht_be"};
         
+        if (artivm_drain_queues()) return 1;
         for (int cond = 0; cond < 3; cond++) {
-            // Reset queues
-            for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
-                g_meta->queues[i].info.head = 0;
-                g_meta->queues[i].info.tail = 0;
-                __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
-            }
-            __asm__ volatile("dsb sy" ::: "memory");
             g_meta->ack_tail = g_meta->ack_head;
             __asm__ volatile("dmb sy" ::: "memory");
             usleep(50000);
@@ -1240,6 +1254,7 @@ int main(int argc, char *argv[]) {
                     printf("%s,%d,-1\n", conditions[cond], seq_id);
                 }
             }
+            if (artivm_drain_queues()) return 1;
         }
     }
 
@@ -1894,12 +1909,9 @@ int main(int argc, char *argv[]) {
         printf("╚═══════════════════════════════════════════════════════════════╝\n");
         printf("Verifying: RT never uses dynamic pool, overwrites oldest on full.\n\n");
         
-        // Reset queue and stats completely
-        g_meta->queues[ARTIVM_Q_RT].info.head = 0;
-        g_meta->queues[ARTIVM_Q_RT].info.tail = 0;
+        if (artivm_drain_queues()) return 1;
         g_meta->stats.rx_count[ARTIVM_Q_RT] = 0;
         g_meta->stats.drop_count[ARTIVM_Q_RT] = 0;
-        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[ARTIVM_Q_RT].info) : "memory");
         __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[ARTIVM_Q_RT]) : "memory");
         __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.drop_count[ARTIVM_Q_RT]) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
@@ -2061,11 +2073,8 @@ int main(int argc, char *argv[]) {
         printf("╚═══════════════════════════════════════════════════════════════╝\n");
         printf("Verifying: HR never uses dynamic pool, blocks on full queue.\n\n");
         
-        // Reset queue state completely
-        g_meta->queues[ARTIVM_Q_HR].info.head = 0;
-        g_meta->queues[ARTIVM_Q_HR].info.tail = 0;
+        if (artivm_drain_queues()) return 1;
         g_meta->stats.rx_count[ARTIVM_Q_HR] = 0;
-        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[ARTIVM_Q_HR].info) : "memory");
         __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[ARTIVM_Q_HR]) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
         usleep(10000);
@@ -2225,17 +2234,10 @@ int main(int argc, char *argv[]) {
         printf("╚═══════════════════════════════════════════════════════════════╝\n");
         printf("Verifying: RT/HR use static only, HT/BE can borrow from dynamic.\n\n");
         
-        // Reset all queues and dynamic pool
+        if (artivm_drain_queues()) return 1;
         for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
-            g_meta->queues[i].info.head = 0;
-            g_meta->queues[i].info.tail = 0;
             g_meta->stats.rx_count[i] = 0;
-            __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
-        }
-        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
-            g_meta->dynamic_bitmap[w] = 0;
-            __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->dynamic_bitmap[w]) : "memory");
         }
         __asm__ volatile("dsb sy" ::: "memory");
         usleep(10000);
@@ -2409,12 +2411,9 @@ int main(int argc, char *argv[]) {
         printf("Verifying: Layer 1 (RT/HR) ALWAYS processed before Layer 2 (HT/BE).\n");
         printf("Test Method: Multiple sampling intervals to catch timing issues.\n\n");
         
-        // Reset all queues and stats
+        if (artivm_drain_queues()) return 1;
         for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
-            g_meta->queues[i].info.head = 0;
-            g_meta->queues[i].info.tail = 0;
             g_meta->stats.rx_count[i] = 0;
-            __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
         }
         __asm__ volatile("dsb sy" ::: "memory");
@@ -2520,12 +2519,9 @@ int main(int argc, char *argv[]) {
         printf("\n[TEST-2] Starvation Prevention Check\n");
         printf("  Verifying HT/BE are eventually served when RT/HR drain...\n\n");
         
-        // Reset
+        if (artivm_drain_queues()) return 1;
         for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
-            g_meta->queues[i].info.head = 0;
-            g_meta->queues[i].info.tail = 0;
             g_meta->stats.rx_count[i] = 0;
-            __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
         }
         __asm__ volatile("dsb sy" ::: "memory");
@@ -2801,17 +2797,7 @@ int main(int argc, char *argv[]) {
         // =====================================================================
         printf("[TEST-1] Bitmap Allocation Correctness\n");
         
-        // Reset all queues and dynamic pool
-        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
-            g_meta->queues[i].info.head = 0;
-            g_meta->queues[i].info.tail = 0;
-            __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
-        }
-        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
-            g_meta->dynamic_bitmap[w] = 0;
-            __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->dynamic_bitmap[w]) : "memory");
-        }
-        __asm__ volatile("dsb sy" ::: "memory");
+        if (artivm_drain_queues()) return 1;
         usleep(10000);
         
         // Track all allocations
@@ -3004,16 +2990,11 @@ int main(int argc, char *argv[]) {
         
         // Reset all stats
         printf("[Reset] Clearing all counters...\n");
+        if (artivm_drain_queues()) return 1;
         for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
-            g_meta->queues[i].info.head = 0;
-            g_meta->queues[i].info.tail = 0;
             g_meta->stats.rx_count[i] = 0;
             g_meta->stats.drop_count[i] = 0;
-            __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
-        }
-        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
-            g_meta->dynamic_bitmap[w] = 0;
         }
         __asm__ volatile("dsb sy" ::: "memory");
         
@@ -3029,11 +3010,7 @@ int main(int argc, char *argv[]) {
                             ARTIVM_TRAFFIC_HT, ARTIVM_TRAFFIC_BE};
         
         for (int q = 0; q < 4; q++) {
-            // Reset queue
-            g_meta->queues[q].info.head = 0;
-            g_meta->queues[q].info.tail = 0;
-            __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[q].info) : "memory");
-            __asm__ volatile("dsb sy" ::: "memory");
+            if (artivm_drain_queues()) return 1;
             
             char msg[64];
             snprintf(msg, sizeof(msg), "BENCH_%s_DATA", queue_names[q]);
@@ -3066,12 +3043,10 @@ int main(int argc, char *argv[]) {
         printf("Benchmark 2: Mixed Traffic (All 4 Queues Simultaneously)\n");
         printf("═══════════════════════════════════════════════════════════════\n");
         
-        // Reset all
+        if (artivm_drain_queues()) return 1;
         for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
-            g_meta->queues[i].info.head = 0;
-            g_meta->queues[i].info.tail = 0;
             g_meta->stats.rx_count[i] = 0;
-            __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
+            __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
         }
         __asm__ volatile("dsb sy" ::: "memory");
         
