@@ -1270,8 +1270,7 @@ int main(int argc, char *argv[]) {
 
     // ========================================================================
     // EXPERIMENT: RT Jitter Isolation Test (jitter)
-    // Purpose: Prove Layer-1 protects RT even under HT/BE flood
-    // Usage: ./artivm_test jitter [num_probes]
+    // Usage: ./artivm_test jitter [num_probes] [all-acks]
     // Output: CSV with condition, seq, rtt_ns
     // ========================================================================
     if (argc > 1 && strcmp(argv[1], "jitter") == 0) {
@@ -1285,7 +1284,11 @@ int main(int argc, char *argv[]) {
         printf("condition,seq,rtt_ns\n");
         
         const char *conditions[] = {"isolated", "with_ht", "with_ht_be"};
-        
+
+        // FreeRTOS treats the first word as the probe ID. Zero leaves the
+        // ACK ring for RT. The original text-only payload requested an ACK
+        // for every background packet and could overwrite an unread RT ACK.
+        const size_t bg_offset = argc > 3 && !strcmp(argv[3], "all-acks") ? 0 : sizeof(uint32_t);
         if (artivm_drain_queues()) return 1;
         for (int cond = 0; cond < 3; cond++) {
             g_meta->ack_tail = g_meta->ack_head;
@@ -1298,9 +1301,9 @@ int main(int argc, char *argv[]) {
                 // Inject background traffic
                 if (cond >= 1) {
                     // HT flood: 20 packets between RT probes
-                    char bg[64];
+                    char bg[64] = {0};
                     for (int b = 0; b < 20; b++) {
-                        snprintf(bg, sizeof(bg), "BG_HT_%d", i * 20 + b);
+                        snprintf(bg + bg_offset, sizeof(bg) - bg_offset, "BG_HT_%d", i * 20 + b);
                         artivm_enqueue_smart_ex(ARTIVM_Q_HT, bg, 64, ARTIVM_TRAFFIC_HT, 0);
                     }
                     if (i % 5 == 0) {
@@ -1310,9 +1313,9 @@ int main(int argc, char *argv[]) {
                 }
                 if (cond >= 2) {
                     // BE flood: 20 more packets
-                    char bg[64];
+                    char bg[64] = {0};
                     for (int b = 0; b < 20; b++) {
-                        snprintf(bg, sizeof(bg), "BG_BE_%d", i * 20 + b);
+                        snprintf(bg + bg_offset, sizeof(bg) - bg_offset, "BG_BE_%d", i * 20 + b);
                         artivm_enqueue_smart_ex(ARTIVM_Q_BE, bg, 64, ARTIVM_TRAFFIC_BE, 0);
                     }
                 }
@@ -1337,6 +1340,7 @@ int main(int argc, char *argv[]) {
                     while (tail != head) {
                         uint32_t idx = tail % ARTIVM_ACK_RING_SIZE;
                         if (g_meta->ack_ring[idx].status == 1 &&
+                            g_meta->ack_ring[idx].queue_idx == ARTIVM_Q_RT &&
                             g_meta->ack_ring[idx].seq_id == seq_id) {
                             uint64_t t2 = get_cntpct();
                             uint64_t rtt_ns = ticks_to_ns(t1, t2, timer_freq);
@@ -2446,6 +2450,7 @@ int main(int argc, char *argv[]) {
         printf("  wrr            - WRR scheduling ratio verification\n");
         printf("\n[Latency Measurement]\n");
         printf("  rtt            - Round-trip time measurement\n");
+        printf("  jitter N [all-acks] - RT jitter, optionally request background ACKs too\n");
         printf("  latency        - One-way latency measurement\n");
         printf("  sync           - Clock synchronization test\n");
         printf("\n[Other]\n");
