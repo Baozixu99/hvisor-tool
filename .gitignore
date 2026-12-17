@@ -1,5 +1,7 @@
 .vscode/
 /tools/hvisor
+/tools/artivm_test
+/tools/rtism_test
 /tools/ivc_demo
 /tools/rpmsg_demo
 *.mod.[co]

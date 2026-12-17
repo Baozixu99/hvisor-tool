@@ -3,16 +3,31 @@ ARCH ?= arm64
 LOG ?= LOG_INFO
 DEBUG ?= n
 VIRTIO_GPU ?= n
+IVC ?= n
+RPMSG ?= n
+
+TOOLS := hvisor
+ifeq ($(ARCH),arm64)
+TOOLS += artivm_test rtism_test
+endif
+MODULES := hvisor.ko
+ifeq ($(IVC),y)
+TOOLS += ivc_demo
+MODULES += ivc.ko
+endif
+ifeq ($(RPMSG),y)
+TOOLS += rpmsg_demo
+endif
 
 export KDIR
 export ARCH
 export LOG
-export VIRTIO_GPU
+export VIRTIO_GPU IVC RPMSG
 
-.PHONY: all help env tools driver clean transfer tftp transfer_nxp check-kdir
+.PHONY: all help env tools driver clean transfer tftp cp check-kdir
 
 OUTPUT_DIR ?= output
-TFTP_DIR ?= ~/tftp
+TFTP_DIR ?= /mnt/d/Desktop/tftp/ft/ARTIVM
 
 all: tools driver
 
@@ -28,6 +43,9 @@ help:
 	@echo "  LOG=LEVEL        Log level (default: LOG_INFO)"
 	@echo "  KDIR=path        Linux kernel source path (required)"
 	@echo "  VIRTIO_GPU=y|n   Enable GPU support (default: n)"
+	@echo "  IVC=y            Also build ivc.ko and ivc_demo"
+	@echo "  RPMSG=y          Also build rpmsg_demo"
+	@echo "  TFTP_DIR=path    Destination of make tftp"
 
 env:
 	git submodule update --init --recursive
@@ -36,36 +54,28 @@ check-kdir:
 ifeq ($(KDIR),)
 	$(error Linux kernel directory is not set. Please set environment variable 'KDIR')
 endif
-cp:
-	chmod +777 tools/hvisor
-	chmod +777 driver/hvisor.ko
-	cp tools/hvisor /mnt/d/Desktop/tftp/ft
-	cp driver/hvisor.ko /mnt/d/Desktop/tftp/ft
+
 tools: env
 	$(MAKE) -C tools all
 	@mkdir -p $(OUTPUT_DIR)
-	cp tools/hvisor $(OUTPUT_DIR)
+	cp $(addprefix tools/,$(TOOLS)) "$(OUTPUT_DIR)"
 	
 driver: env check-kdir
 	$(MAKE) -C driver all
 	@mkdir -p $(OUTPUT_DIR)
-	cp driver/hvisor.ko $(OUTPUT_DIR)
+	cp $(addprefix driver/,$(MODULES)) "$(OUTPUT_DIR)"
 
 transfer: all
 	./trans_file.sh ./tools/hvisor 
 	./trans_file.sh ./driver/hvisor.ko 
 
+cp: tftp
+
 tftp:
-	@mkdir -p $(OUTPUT_DIR)
-	@if [ -n "$(wildcard $(OUTPUT_DIR)/*)" ]; then \
-		cp $(OUTPUT_DIR)/* $(TFTP_DIR); \
-		echo "Copied files to $(TFTP_DIR):"; \
-		ls -1 $(OUTPUT_DIR); \
-	else \
-		echo "No files found in $(OUTPUT_DIR), skipping copy."; \
-	fi
+	@test -d "$(TFTP_DIR)"
+	cp $(addprefix $(OUTPUT_DIR)/,$(TOOLS) $(MODULES)) "$(TFTP_DIR)/"
 
 clean: check-kdir
-	make -C tools clean
-	make -C driver clean
-	rm -rf $(OUTPUT_DIR)
+	$(MAKE) -C tools clean
+	$(MAKE) -C driver clean
+	rm -f $(addprefix $(OUTPUT_DIR)/,hvisor hvisor.ko artivm_test rtism_test ivc.ko ivc_demo rpmsg_demo)

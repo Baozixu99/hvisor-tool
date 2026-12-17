@@ -32,7 +32,9 @@ For example, to compile the command-line tools for `arm64`, you can run:
 make all ARCH=arm64 LOG=LOG_WARN KDIR=~/linux
 ```
 
-This will generate the tools in `tools/hvisor` and the kernel module in `driver/hvisor.ko`, which you can copy to the root Linux root filesystem and use.
+On arm64, `output/` contains `hvisor`, `hvisor.ko`, `artivm_test` and `rtism_test`. Both clients use the same module. Match the client to the FreeRTOS firmware. Stop Zone 1 and clear the overlapping queues before switching protocols.
+
+Set `IVC=y` to add `ivc.ko` and `ivc_demo`, or `RPMSG=y` to add `rpmsg_demo`. After building, run `make tftp TFTP_DIR=/path/to/tftp` with the same options to copy only the selected artifacts.
 
 ## Usage Steps
 

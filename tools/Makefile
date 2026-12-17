@@ -1,21 +1,25 @@
-sources ?= $(wildcard *.c) ../cJSON/cJSON.c
-objects ?= $(sources:.c=.o)
-ivc_demo_object ?= ivc_demo.o
-rpmsg_demo_object ?= rpmsg_demo.o
-artivm_test_object ?= artivm_driver.o
-rtism_test_object ?= rtism_driver.o rtism_lpa.o
-hvisor_objects ?= $(filter-out $(ivc_demo_object) $(rpmsg_demo_object) $(artivm_test_object) $(rtism_test_object), $(objects))
+# The management tool never links either benchmark or the optional demos.
+hvisor_objects := event_monitor.o hvisor.o log.o safe_cjson.o virtio.o \
+                  virtio_blk.o virtio_console.o virtio_net.o cJSON.o
+programs := hvisor
+ifeq ($(ARCH),arm64)
+programs += artivm_test rtism_test
+endif
+ifeq ($(IVC),y)
+programs += ivc_demo
+endif
+ifeq ($(RPMSG),y)
+programs += rpmsg_demo
+endif
 ROOT ?= /
 
 CFLAGS := -Wall -Wextra -DLOG_USE_COLOR -DHLOG=$(LOG) --sysroot=$(ROOT)
 include_dirs := -I../include -I./include -I../cJSON -lpthread -static
 LIBS := -L$(ROOT)/usr/lib/aarch64-linux-gnu -L$(ROOT)/lib
 ifeq ($(VIRTIO_GPU), y)
-	sources += $(wildcard ./virtio_gpu/*.c)
+	hvisor_objects += $(patsubst %.c,%.o,$(wildcard virtio_gpu/*.c))
 	CFLAGS += -DENABLE_VIRTIO_GPU
 endif
-
-include $(sources:.c=.d)
 
 ifeq ($(DEBUG), y)
 	CFLAGS += -g -O0
@@ -48,31 +52,26 @@ endif
 
 .PHONY: all clean
 
-all: hvisor ivc_demo rpmsg_demo artivm_test rtism_test
+all: $(programs)
 
-%.d: %.c
-	@set -e; rm -f $@; \
-	$(CC) -MM $(include_dirs) $< > $@.$$$$; \
-	sed 's,\($*\)\.o[ :]*,\1.o $@ : ,g' < $@.$$$$ > $@; \
-	rm -f $@.$$$$
+# Keep cJSON build products outside the submodule. Generate dependencies
+# together with the object so a header rename cannot break make clean.
+cJSON.o: ../cJSON/cJSON.c Makefile
+	$(CC) $(CFLAGS) $(include_dirs) $(LIBS) -MMD -MP -MF $@.d -c -o $@ $<
 
-$(objects): %.o: %.c
-	$(CC) $(CFLAGS) $(include_dirs) $(LIBS) -c -o $@ $<
+%.o: %.c Makefile
+	$(CC) $(CFLAGS) $(include_dirs) $(LIBS) -MMD -MP -MF $@.d -c -o $@ $<
+
+-include $(wildcard *.o.d virtio_gpu/*.o.d)
 
 hvisor: $(hvisor_objects)
-	$(CC) -o $@ $^ $(CFLAGS) $(include_dirs) $(LIBS)
+ivc_demo: ivc_demo.o
+rpmsg_demo: rpmsg_demo.o
+artivm_test: artivm_driver.o
+rtism_test: rtism_driver.o rtism_lpa.o
 
-ivc_demo: $(ivc_demo_object)
-	$(CC) -o $@ $^ $(CFLAGS) $(include_dirs) $(LIBS)
-
-rpmsg_demo: $(rpmsg_demo_object)
-	$(CC) -o $@ $^ $(CFLAGS) $(include_dirs) $(LIBS)
-
-artivm_test: $(artivm_test_object)
-	$(CC) -o $@ $^ $(CFLAGS) $(include_dirs) $(LIBS) -lm
-
-rtism_test: $(rtism_test_object)
-	$(CC) -o $@ $^ $(CFLAGS) $(include_dirs) $(LIBS) -lm
+hvisor ivc_demo rpmsg_demo artivm_test rtism_test:
+	$(CC) -o $@ $^ $(CFLAGS) $(include_dirs) $(LIBS) $(if $(filter %_test,$@),-lm)
 
 clean:
 	rm -f hvisor ivc_demo rpmsg_demo artivm_test rtism_test *.o *.d *.d.* virtio_gpu/*.o virtio_gpu/*.d virtio_gpu/*.d.*
