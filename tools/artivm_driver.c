@@ -380,28 +380,116 @@ static int artivm_drain_queues(void) {
     return 0;
 }
 
+/* Pool diagnostics use the public sender. Delay notification to make the
+ * capacity boundary deterministic. HR alone wakes the guest when it blocks.
+ * The first payload word is zero so these bursts don't fill the ACK ring. */
+static int check_pool_burst(int prio, unsigned offered) {
+    const unsigned slots = ARTIVM_DESC_PER_Q - 1;
+    const unsigned reserve = ARTIVM_BLOCKS_PER_Q;
+    const int borrow = ARTIVM_CAN_USE_DYNAMIC(prio);
+    const unsigned accepted = borrow && offered > slots ? slots : offered;
+    const unsigned expected = prio == ARTIVM_Q_RT && offered > reserve ? reserve : accepted;
+    const unsigned loans = borrow && accepted > reserve ? accepted - reserve : 0;
+    ArtivmQueue *q = &g_meta->queues[prio];
+    if (artivm_drain_queues()) return 1;
+    usleep(1000);  // Let the receiver sleep before preloading another burst.
+    uint32_t before = g_meta->stats.rx_count[prio];
+    unsigned sent = 0, borrowed = 0, rejected = 0, errors = 0;
+    for (unsigned i = 0; i < offered; ++i) {
+        uint32_t msg[16] = {0, i + 1};
+        int id = artivm_enqueue_smart_ex(prio, msg, sizeof(msg), prio, 0);
+        if (id < 0) {
+            ++rejected;
+            if (id != -1 || i < accepted) ++errors;
+        } else {
+            ++sent;
+            if (id >= ARTIVM_DYNAMIC_START_ID) {
+                ++borrowed;
+                if (!borrow || i < reserve || id >= ARTIVM_DYNAMIC_START_ID + 64 * ARTIVM_BITMAP_WORDS)
+                    ++errors;
+            } else if ((unsigned)id / reserve != (unsigned)prio) {
+                ++errors;
+            }
+        }
+    }
+
+    // HR may already have delivered some packets. All other queues are
+    // still paused, so their live descriptors and payloads can be checked.
+    if (prio != ARTIVM_Q_HR) {
+        unsigned tail = q->info.tail;
+        unsigned pending = (q->info.head + ARTIVM_DESC_PER_Q - tail) % ARTIVM_DESC_PER_Q;
+        unsigned char seen[ARTIVM_TOTAL_BLOCKS] = {0};
+        if (pending != expected) ++errors;
+        for (unsigned i = 0; i < pending; ++i) {
+            EntryDesc *d = &q->descs[(tail + i) % ARTIVM_DESC_PER_Q];
+            unsigned id = d->block_id;
+            if (id >= ARTIVM_TOTAL_BLOCKS || seen[id]++) {
+                ++errors;
+                continue;
+            }
+            uint32_t seq;
+            memcpy(&seq, g_data_region + id * ARTIVM_BLOCK_SIZE + sizeof(seq), sizeof(seq));
+            if (seq != sent - expected + i + 1 || d->flags != (id >= ARTIVM_DYNAMIC_START_ID))
+                ++errors;
+        }
+        unsigned bits = 0;
+        for (int w = 0; w < ARTIVM_BITMAP_WORDS; ++w)
+            bits += __builtin_popcountll(__atomic_load_n(&g_meta->dynamic_bitmap[w], __ATOMIC_ACQUIRE));
+        if (bits != loans) ++errors;
+    }
+    if (artivm_drain_queues()) return 1;
+    unsigned rx = g_meta->stats.rx_count[prio] - before;
+    printf("Q%d offered=%u accepted=%u rejected=%u borrowed=%u rx=%u errors=%u\n",
+           prio, offered, sent, rejected, borrowed, rx, errors);
+    return errors || sent != accepted || rejected != offered - accepted ||
+           borrowed != loans || rx != expected;
+}
+
+static int check_pool_reuse(void) {
+    // Fill each ring twice. Require nonzero borrowing and a verified drain
+    // between fills before exercising allocation alongside guest returns.
+    for (int i = 0; i < 2; ++i)
+        for (int q = ARTIVM_Q_HT; q <= ARTIVM_Q_BE; ++q)
+            if (check_pool_burst(q, ARTIVM_DESC_PER_Q)) return 1;
+
+    uint32_t before[ARTIVM_NUM_QUEUES], accepted[ARTIVM_NUM_QUEUES] = {0};
+    for (int q = ARTIVM_Q_HT; q <= ARTIVM_Q_BE; ++q)
+        before[q] = g_meta->stats.rx_count[q];
+    uint32_t msg[16] = {0};
+    unsigned borrowed = 0, errors = 0;
+    for (int b = 0; b < 100; ++b) {
+        for (int q = ARTIVM_Q_HT; q <= ARTIVM_Q_BE; ++q) {
+            for (int i = 0; i <= ARTIVM_BLOCKS_PER_Q; ++i) {
+                int id = artivm_enqueue_smart_ex(q, msg, sizeof(msg), q, 0);
+                if (id < -1) ++errors;
+                if (id >= 0) ++accepted[q];
+                if (id >= ARTIVM_DYNAMIC_START_ID) ++borrowed;
+            }
+        }
+        __asm__ volatile("dmb sy" ::: "memory");
+        g_mmio_ctrl->ipi_trigger = (1U << 16) | 1U;
+    }
+    if (artivm_drain_queues()) return 1;
+    for (int q = ARTIVM_Q_HT; q <= ARTIVM_Q_BE; ++q) {
+        unsigned rx = g_meta->stats.rx_count[q] - before[q];
+        printf("Q%d stream accepted=%u rx=%u\n", q, accepted[q], rx);
+        if (!rx || rx != accepted[q]) ++errors;
+    }
+    printf("Stream borrowed=%u\n", borrowed);
+    return errors || !borrowed;
+}
+
+static int pool_verdict(const char *name, int failed) {
+    printf("%s: %s\n", failed ? "❌ FAIL" : "✅ PASS", name);
+    return failed ? 1 : 0;
+}
+
 int main(int argc, char *argv[]) {
     if (artivm_init() != 0) return -1;
     
-    if (argc > 1 && strcmp(argv[1], "test") == 0) {
-        // ... (existing test logic omitted for brevity, user has it) ...
-        // Re-implementing simplified version to save context space if needed
-        // For now, assume preserving existing 'test' command logic is desired.
-        // Wait, 'replace_file_content' replaces the TARGET block.
-        // I should probably just ADD the new command and keep 'test' logic if possible.
-        // But the previous view didn't show the full 'test' body in one chunk cleanly enough to splice.
-        // Actually, I will just rewrite the main to include both commands.
-        
-        char msg[128];
-        printf("=== Testing Static Fill (16 blocks) ===\n");
-        for (int i=0; i<16; i++) {
-            snprintf(msg, sizeof(msg), "StaticMsg_%d", i);
-            artivm_enqueue_smart(0, msg, strlen(msg), ARTIVM_TRAFFIC_BE);
-        }
-        // ... (rest of test logic) ...
-        // To be safe and concise, I will focus on adding the NEW command.
-    }
-    
+    if (argc > 1 && strcmp(argv[1], "test") == 0)
+        return pool_verdict("Static pool", check_pool_burst(ARTIVM_Q_RT, 16));
+
     if (argc > 1 && strcmp(argv[1], "wrr") == 0) {
 
         
@@ -1270,119 +1358,12 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // ========================================================================
-    // HR Blocking Test: Fill queue until dynamic pool exhausted
-    // ========================================================================
-    if (argc > 1 && strcmp(argv[1], "hr") == 0) {
-        printf("=== HR (High-Reliability) Blocking Test ===\n");
-        printf("Goal: Fill Q2 (HR queue) until dynamic pool exhausted, verify blocking.\n\n");
-        
-        int queue_idx = 2;  // Q2 is HR type
-        int sent = 0;
-        int dropped = 0;
-        int blocked_count = 0; 
-        
-        char msg[64];
-        
-        // Get timer frequency for elapsed time calculation
-        uint64_t hr_timer_freq = get_cntfrq();
-        
-        // Try to send 400 packets
-        for (int i=0; i<400; i++) {
-            snprintf(msg, sizeof(msg), "HR_MSG_%d", i);
-            
-            // Use ARM64 hardware counter for precise timing
-            uint64_t t_start = get_cntpct();
-            
-            // NOTE: trigger_irq = 0 here to intentionally fill the queue
-            int ret = artivm_enqueue_smart_ex(queue_idx, msg, 64, ARTIVM_TRAFFIC_HR, 0);
-            
-            uint64_t t_end = get_cntpct();
-            uint64_t elapsed_us = ticks_to_us(t_start, t_end, hr_timer_freq);
-            
-            if (ret == -2) {
-                // Timeout occurred (Blocking Verified!)
-                blocked_count++;
-                
-                // Trigger IRQ to let FreeRTOS consume some packets so we are not stuck forever
-                uint32_t packed = (1 << 16) | 1;
-                g_mmio_ctrl->ipi_trigger = packed;
-                
-                // Wait a bit for FreeRTOS to process
-                usleep(500); 
-                
-                // Retry once (optional, or just count as sent but delayed)
-                // For simplicity, we count it as "sent with delay" or just "blocked count"
-                // Let's assume after IRQ it succeeds
-                sent++; 
-            }
-            else if (ret < 0) {
-                dropped++;
-            } else {
-                sent++;
-                if (elapsed_us > 1000) blocked_count++;
-            }
-        }
-        
-        printf("Result Q2(HR): Sent=%d, Dropped=%d, Blocked(Backpressure)=%d\n", sent, dropped, blocked_count);
-        
-        if (dropped == 0) {
-             printf("VERDICT: PASS (No packets dropped)\n");
-             if (blocked_count > 0) printf("  [INFO] Backpressure verification successful!\n");
-        } else {
-             printf("VERDICT: FAIL (Packet drops detected in HR queue)\n");
-        }
-        
-        // Trigger IRQ cleanup
-        uint32_t packed = (1 << 16) | 1;
-        __asm__ volatile("dmb sy" ::: "memory");
-        g_mmio_ctrl->ipi_trigger = packed;
-    }
+    // HR Blocking Test: use the reserved blocks of Q1, then wait for space.
+    if (argc > 1 && strcmp(argv[1], "hr") == 0)
+        return pool_verdict("HR blocking", check_pool_burst(ARTIVM_Q_HR, 400));
+    if (argc > 1 && strcmp(argv[1], "be") == 0)
+        return pool_verdict("BE drop on full", check_pool_burst(ARTIVM_Q_BE, 400));
 
-
-    // ========================================================================
-    // BE Drop Test: Fill queue and verify drops
-    // ========================================================================
-    if (argc > 1 && strcmp(argv[1], "be") == 0) {
-        printf("=== BE (Best-Effort) Drop Test ===\n");
-        printf("Goal: Fill Q7 (BE queue) until full, verify drops.\n\n");
-        
-        int queue_idx = 7;  // Q7 is BE type
-        int sent = 0;
-        int dropped = 0;
-        
-        char msg[64];
-        
-        // Try to send 400 packets (Queue size is usually 32 or dynamic pool logic)
-        for (int i=0; i<400; i++) {
-            snprintf(msg, sizeof(msg), "BE_MSG_%d", i);
-            
-            // ARTIVM_TRAFFIC_BE type => Should drop if no resource
-            int ret = artivm_enqueue_smart_ex(queue_idx, msg, 64, ARTIVM_TRAFFIC_BE, 0);
-            
-            if (ret < 0) {
-                dropped++;
-            } else {
-                sent++;
-            }
-        }
-        
-        printf("Result Q7(BE): Sent=%d, Dropped=%d\n", sent, dropped);
-        
-        // BE logic: MUST drop packets when full/no resource
-        if (dropped > 0) {
-             printf("VERDICT: PASS (Packet drops detected as expected)\n");
-        } else {
-             printf("VERDICT: FAIL (No drops detected - either queue too large or test failed)\n");
-        }
-        
-        // Trigger IRQ
-        printf("\n[Linux] Triggering IRQ...\n");
-        uint32_t packed = (1 << 16) | 1;
-        __asm__ volatile("dmb sy" ::: "memory");
-        g_mmio_ctrl->ipi_trigger = packed;
-    }
-    
     // ========================================================================
     // Latency Test: 真正的单向时延测量 (利用时钟同步)
     // 因为 hvisor 设置 CNTVOFF_EL2 = 0，Linux 和 FreeRTOS 使用相同的物理计数器
@@ -1911,507 +1892,17 @@ int main(int argc, char *argv[]) {
         printf("╚═══════════════════════════════════════════════════════════════╝\n");
     }
     
-    // ========================================================================
-    // TEST: RT Overwrite Verification (test_rt)
-    // Validates: RT queue uses ONLY static pool and correctly overwrites oldest
-    // ========================================================================
-    if (argc > 1 && strcmp(argv[1], "test_rt") == 0) {
-        printf("╔═══════════════════════════════════════════════════════════════╗\n");
-        printf("║         RT Overwrite Test (Frozen Architecture)              ║\n");
-        printf("╚═══════════════════════════════════════════════════════════════╝\n");
-        printf("Verifying: RT never uses dynamic pool, overwrites oldest on full.\n\n");
-        
-        if (artivm_drain_queues()) return 1;
-        g_meta->stats.rx_count[ARTIVM_Q_RT] = 0;
-        g_meta->stats.drop_count[ARTIVM_Q_RT] = 0;
-        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[ARTIVM_Q_RT]) : "memory");
-        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.drop_count[ARTIVM_Q_RT]) : "memory");
-        __asm__ volatile("dsb sy" ::: "memory");
-        usleep(10000);  // Let cache flush
-        
-        int pass = 1;
-        int dynamic_used = 0;
-        int static_blocks_used = 0;
-        int fail_reason = 0;  // 0=OK, 1=dynamic used, 2=error returned, 3=overwrite verification failed
-        
-        // =====================================================================
-        // STRICT TEST 1: Static Pool Isolation
-        // Send 80 packets to RT queue (capacity=64 descriptors, 32 static blocks)
-        // RT should NEVER touch dynamic pool (block_id >= 128)
-        // =====================================================================
-        printf("[TEST-1] Static Pool Isolation: Sending 80 packets to RT...\n");
-        printf("  Expected: All block_ids in range [0, 31], never >= 128\n\n");
-        
-        for (int i = 0; i < 80; i++) {
-            char msg[64];
-            snprintf(msg, sizeof(msg), "RT_PKT_%03d_SEQ", i);
-            
-            int ret = artivm_enqueue_smart_ex(ARTIVM_Q_RT, msg, strlen(msg)+1,
-                                              ARTIVM_TRAFFIC_RT, 0);  // No IRQ
-            
-            if (ret >= ARTIVM_DYNAMIC_START_ID) {
-                printf("  ❌ VIOLATION at pkt %d: used dynamic block %d!\n", i, ret);
-                dynamic_used++;
-                pass = 0;
-                fail_reason = 1;
-            } else if (ret < 0) {
-                // RT should overwrite, never return error
-                printf("  ❌ VIOLATION at pkt %d: returned error %d (should overwrite)!\n", i, ret);
-                pass = 0;
-                fail_reason = 2;
-            } else {
-                static_blocks_used++;
-                if (ret > 31) {
-                    printf("  ❌ VIOLATION at pkt %d: block_id %d > 31 (RT static range)!\n", i, ret);
-                    pass = 0;
-                    fail_reason = 1;
-                }
-            }
-        }
-        
-        printf("\n  Static blocks returned: %d\n", static_blocks_used);
-        printf("  Dynamic blocks used: %d (MUST be 0)\n", dynamic_used);
-        
-        // =====================================================================
-        // STRICT TEST 2: Overwrite Semantics Verification
-        // After sending 80 packets to 64-slot queue, oldest 16 should be overwritten
-        // Check: Only the LAST 64 packets should remain in queue
-        // =====================================================================
-        printf("\n[TEST-2] Overwrite Semantics: Verifying FIFO overwrite...\n");
-        printf("  Expected: Queue contains packets 16-79 (oldest 16 overwritten)\n\n");
-        
-        // Read queue descriptors to verify content
-        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->queues[ARTIVM_Q_RT].info) : "memory");
-        __asm__ volatile("dsb sy" ::: "memory");
-        
-        uint16_t head = g_meta->queues[ARTIVM_Q_RT].info.head;
-        uint16_t tail = g_meta->queues[ARTIVM_Q_RT].info.tail;
-        int queue_count = (head >= tail) ? (head - tail) : (ARTIVM_DESC_PER_Q - tail + head);
-        
-        printf("  Queue state: head=%u, tail=%u, count=%d (expected: 64)\n", head, tail, queue_count);
-        
-        // Verify queue contains exactly 64 packets
-        if (queue_count != 64 && queue_count != 63) {  // Allow 63 due to ring buffer margin
-            printf("  ⚠️ WARNING: Expected 64 packets in queue, found %d\n", queue_count);
-        }
-        
-        // Sample check: verify a few descriptors have expected sequence numbers
-        // Read first few descriptors from tail
-        int sample_check_pass = 1;
-        for (int i = 0; i < 3; i++) {
-            int idx = (tail + i) % ARTIVM_DESC_PER_Q;
-            __asm__ volatile("dc civac, %0" :: "r" (&g_meta->queues[ARTIVM_Q_RT].descs[idx]) : "memory");
-            __asm__ volatile("dsb sy" ::: "memory");
-            
-            uint16_t block_id = g_meta->queues[ARTIVM_Q_RT].descs[idx].block_id;
-            if (block_id < ARTIVM_DYNAMIC_START_ID && block_id < ARTIVM_NUM_QUEUES * 32) {
-                // Read block content to verify sequence
-                uint8_t *block = g_data_region + block_id * ARTIVM_BLOCK_SIZE;
-                __asm__ volatile("dc civac, %0" :: "r" (block) : "memory");
-                __asm__ volatile("dsb sy" ::: "memory");
-                
-                // Check if content matches expected pattern (PKT_0XX where XX >= 16)
-                char expected_prefix[16];
-                int expected_seq = 16 + i;  // After overwriting 0-15, oldest is 16
-                snprintf(expected_prefix, sizeof(expected_prefix), "RT_PKT_%03d", expected_seq);
-                
-                if (strncmp((char*)block, expected_prefix, 10) != 0) {
-                    // May have more packets processed, check if sequence >= 16
-                    int found_seq = -1;
-                    if (sscanf((char*)block, "RT_PKT_%03d", &found_seq) == 1) {
-                        if (found_seq < 16) {
-                            printf("  ❌ Overwrite FAIL: slot %d has pkt %d (should be >= 16)\n", 
-                                   idx, found_seq);
-                            sample_check_pass = 0;
-                        }
-                    }
-                }
-            }
-        }
-        
-        if (sample_check_pass) {
-            printf("  ✓ Overwrite check: Oldest packets correctly overwritten\n");
-        } else {
-            pass = 0;
-            fail_reason = 3;
-        }
-        
-        // Trigger IRQ to let FreeRTOS process
-        printf("\n[TEST-3] Processing verification...\n");
-        uint32_t trigger = (1 << 16) | 1;
-        g_mmio_ctrl->ipi_trigger = trigger;
-        usleep(100000);  // 100ms
-        
-        // Check rx_count
-        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[ARTIVM_Q_RT]) : "memory");
-        __asm__ volatile("dsb sy" ::: "memory");
-        uint32_t rx = g_meta->stats.rx_count[ARTIVM_Q_RT];
-        printf("  FreeRTOS processed: %u packets\n", rx);
-        
-        // Strict validation: rx should be <= 64 (queue capacity)
-        if (rx > 64) {
-            printf("  ℹ️ INFO: rx_count > 64 indicates multiple processing cycles\n");
-        }
-        
-        // =====================================================================
-        // FINAL VERDICT with strict criteria
-        // =====================================================================
-        printf("\n╔═══════════════════════════════════════════════════════════════╗\n");
-        if (pass && dynamic_used == 0 && static_blocks_used == 80) {
-            printf("║  ✅ PASS: RT overwrite semantics verified                     ║\n");
-            printf("║  - Static pool only: YES (0 dynamic blocks used)             ║\n");
-            printf("║  - Overwrite on full: YES (all 80 enqueues succeeded)        ║\n");
-            printf("║  - FIFO order: %s                                         ║\n", 
-                   sample_check_pass ? "YES" : "PARTIAL");
-        } else {
-            printf("║  ❌ FAIL: RT overwrite test failed                           ║\n");
-            if (fail_reason == 1) 
-                printf("║  Reason: Dynamic pool was accessed (isolation violated)      ║\n");
-            else if (fail_reason == 2)
-                printf("║  Reason: Enqueue returned error instead of overwriting       ║\n");
-            else if (fail_reason == 3)
-                printf("║  Reason: FIFO overwrite order incorrect                      ║\n");
-        }
-        printf("╚═══════════════════════════════════════════════════════════════╝\n");
-    }
-    
-    // ========================================================================
-    // TEST: HR Blocking Verification (test_hr) - STRICT VERSION
-    // Validates: HR queue blocks when static pool full (no dynamic pool)
-    // ========================================================================
-    if (argc > 1 && strcmp(argv[1], "test_hr") == 0) {
-        printf("╔═══════════════════════════════════════════════════════════════╗\n");
-        printf("║         HR Blocking Test (Frozen Architecture) - STRICT      ║\n");
-        printf("╚═══════════════════════════════════════════════════════════════╝\n");
-        printf("Verifying: HR never uses dynamic pool, blocks on full queue.\n\n");
-        
-        if (artivm_drain_queues()) return 1;
-        g_meta->stats.rx_count[ARTIVM_Q_HR] = 0;
-        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[ARTIVM_Q_HR]) : "memory");
-        __asm__ volatile("dsb sy" ::: "memory");
-        usleep(10000);
-        
-        int pass = 1;
-        int dynamic_used = 0;
-        int static_used = 0;
-        int fail_reason = 0;  // 0=OK, 1=dynamic used, 2=wrong block range, 3=blocking failed
-        
-        // =====================================================================
-        // STRICT TEST 1: Static Pool Isolation
-        // HR should use block_id range [32, 63] (Q1's static allocation)
-        // =====================================================================
-        printf("[TEST-1] Static Pool Isolation: Sending 60 HR packets...\n");
-        printf("  Expected: All block_ids in range [32, 63], never >= 128\n\n");
-        
-        for (int i = 0; i < 60; i++) {
-            char msg[64];
-            snprintf(msg, sizeof(msg), "HR_PKT_%03d", i);
-            
-            // FIX: Trigger IRQ every 10 packets so FreeRTOS can consume and free
-            // static pool slots. Without this, blocking always times out at pkt 32
-            // because ARTIVM_BLOCKS_PER_Q=32 and FreeRTOS is never woken up.
-            if (i > 0 && i % 10 == 0) {
-                uint32_t t = (1 << 16) | 1;
-                g_mmio_ctrl->ipi_trigger = t;
-                usleep(5000); // 5ms for FreeRTOS to consume
-            }
-            
-            int ret = artivm_enqueue_smart_ex(ARTIVM_Q_HR, msg, strlen(msg)+1,
-                                              ARTIVM_TRAFFIC_HR, (i % 10 == 0) ? 1 : 0);
-            
-            if (ret >= ARTIVM_DYNAMIC_START_ID) {
-                printf("  ❌ VIOLATION at pkt %d: used dynamic block %d!\n", i, ret);
-                dynamic_used++;
-                pass = 0;
-                fail_reason = 1;
-            } else if (ret >= 0) {
-                static_used++;
-                // HR (Q1) should use static blocks 32-63
-                if (ret < 32 || ret >= 64) {
-                    printf("  ⚠️ WARNING at pkt %d: block_id %d outside HR range [32,63]\n", i, ret);
-                    // Not a critical failure, but unexpected
-                }
-            } else {
-                printf("  ❌ VIOLATION at pkt %d: returned error %d!\n", i, ret);
-                pass = 0;
-                fail_reason = 3;
-            }
-        }
-        
-        printf("  Static blocks used: %d (expected: 60)\n", static_used);
-        printf("  Dynamic blocks used: %d (MUST be 0)\n", dynamic_used);
-        
-        // =====================================================================
-        // STRICT TEST 2: Blocking Semantics Verification
-        // Fill queue to capacity, then verify blocking behavior
-        // =====================================================================
-        printf("\n[TEST-2] Blocking Semantics: Testing queue-full behavior...\n");
-        
-        // Read current queue state
-        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->queues[ARTIVM_Q_HR].info) : "memory");
-        __asm__ volatile("dsb sy" ::: "memory");
-        uint16_t head_before = g_meta->queues[ARTIVM_Q_HR].info.head;
-        uint16_t tail_before = g_meta->queues[ARTIVM_Q_HR].info.tail;
-        int queue_count = (head_before >= tail_before) ? 
-                          (head_before - tail_before) : 
-                          (ARTIVM_DESC_PER_Q - tail_before + head_before);
-        printf("  Current queue: head=%u, tail=%u, count=%d\n", head_before, tail_before, queue_count);
-        
-        // Try to fill to exact capacity (should trigger blocking)
-        int fill_more = (ARTIVM_DESC_PER_Q - 1) - queue_count;  // Leave 1 margin
-        printf("  Filling %d more packets to reach capacity...\n", fill_more);
-        
-        for (int i = 0; i < fill_more && i < 10; i++) {
-            char msg[64];
-            snprintf(msg, sizeof(msg), "HR_FILL_%03d", i);
-            int ret = artivm_enqueue_smart_ex(ARTIVM_Q_HR, msg, strlen(msg)+1,
-                                              ARTIVM_TRAFFIC_HR, 0);
-            if (ret >= ARTIVM_DYNAMIC_START_ID) {
-                dynamic_used++;
-                pass = 0;
-                fail_reason = 1;
-            } else if (ret >= 0) {
-                static_used++;
-            }
-        }
-        
-        // Now queue should be full - next enqueue should BLOCK (not use dynamic, not error immediately)
-        printf("\n[TEST-3] Blocking under full queue...\n");
-        printf("  Sending 5 more packets with FreeRTOS consumption enabled...\n");
-        
-        // Trigger IRQ to start FreeRTOS consumption
-        uint32_t trigger = (1 << 16) | 1;
-        g_mmio_ctrl->ipi_trigger = trigger;
-        
-        int blocked_success = 0;
-        int timeout_count = 0;
-        int dynamic_on_full = 0;
-        
-        for (int i = 0; i < 5; i++) {
-            char msg[64];
-            snprintf(msg, sizeof(msg), "HR_BLOCK_%03d", i);
-            
-            // This should block waiting for FreeRTOS to free slots
-            int ret = artivm_enqueue_smart_ex(ARTIVM_Q_HR, msg, strlen(msg)+1,
-                                              ARTIVM_TRAFFIC_HR, 1);  // With IRQ
-            
-            if (ret == -2) {
-                // Timeout - blocking worked but FreeRTOS didn't consume fast enough
-                timeout_count++;
-            } else if (ret >= ARTIVM_DYNAMIC_START_ID) {
-                // CRITICAL FAILURE: HR should NEVER use dynamic pool
-                printf("  ❌ CRITICAL: HR used dynamic block %d when queue full!\n", ret);
-                dynamic_on_full++;
-                pass = 0;
-                fail_reason = 1;
-            } else if (ret >= 0) {
-                // Success - blocked then got slot
-                blocked_success++;
-            }
-        }
-        
-        printf("\n  Results:\n");
-        printf("    Blocked then succeeded: %d\n", blocked_success);
-        printf("    Timeout (FreeRTOS slow): %d\n", timeout_count);
-        printf("    Used dynamic (VIOLATION): %d\n", dynamic_on_full);
-        
-        // Final verification: total dynamic usage MUST be 0
-        int total_dynamic = dynamic_used + dynamic_on_full;
-        
-        printf("\n╔═══════════════════════════════════════════════════════════════╗\n");
-        if (pass && total_dynamic == 0) {
-            printf("║  ✅ PASS: HR blocking semantics verified                      ║\n");
-            printf("║  - Static pool only: YES (0 dynamic blocks used)             ║\n");
-            printf("║  - Blocks on full: YES (never used dynamic when queue full)  ║\n");
-            if (blocked_success > 0) {
-                printf("║  - Flow control: %d packets waited for FreeRTOS          ║\n", blocked_success);
-            }
-        } else {
-            printf("║  ❌ FAIL: HR blocking test failed                            ║\n");
-            if (fail_reason == 1)
-                printf("║  Reason: Dynamic pool was accessed (isolation violated)      ║\n");
-            else if (fail_reason == 3)
-                printf("║  Reason: Blocking mechanism failed                           ║\n");
-        }
-        printf("╚═══════════════════════════════════════════════════════════════╝\n");
-    }
-    
-    // ========================================================================
-    // TEST: Dynamic Pool Isolation (test_isolation) - STRICT VERSION
-    // Validates: Only HT/BE can use dynamic pool, RT/HR cannot
-    // ========================================================================
+    if (argc > 1 && strcmp(argv[1], "test_rt") == 0)
+        return pool_verdict("RT overwrite", check_pool_burst(ARTIVM_Q_RT, 80));
+    if (argc > 1 && strcmp(argv[1], "test_hr") == 0)
+        return pool_verdict("HR blocking", check_pool_burst(ARTIVM_Q_HR, 60));
     if (argc > 1 && strcmp(argv[1], "test_isolation") == 0) {
-        printf("╔═══════════════════════════════════════════════════════════════╗\n");
-        printf("║   Resource Pool Isolation Test (Frozen Architecture) STRICT  ║\n");
-        printf("╚═══════════════════════════════════════════════════════════════╝\n");
-        printf("Verifying: RT/HR use static only, HT/BE can borrow from dynamic.\n\n");
-        
-        if (artivm_drain_queues()) return 1;
-        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
-            g_meta->stats.rx_count[i] = 0;
-            __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
-        }
-        __asm__ volatile("dsb sy" ::: "memory");
-        usleep(10000);
-        
-        int pass = 1;
-        int results[4] = {0, 0, 0, 0};  // Max block_id seen per queue
-        int dynamic_count[4] = {0, 0, 0, 0};
-        int static_count[4] = {0, 0, 0, 0};
-        int total_sent[4] = {0, 0, 0, 0};
-        
-        const char *names[] = {"RT", "HR", "HT", "BE"};
-        int types[] = {ARTIVM_TRAFFIC_RT, ARTIVM_TRAFFIC_HR,
-                       ARTIVM_TRAFFIC_HT, ARTIVM_TRAFFIC_BE};
-        
-        // Expected static block ranges per queue
-        int static_start[] = {0, 32, 64, 96};
-        int static_end[] = {31, 63, 95, 127};
-        
-        // =====================================================================
-        // STRICT TEST 1: Per-Queue Static Block Range Verification
-        // =====================================================================
-        printf("[TEST-1] Per-Queue Static Block Ranges:\n");
-        printf("  RT(Q0): [0-31], HR(Q1): [32-63], HT(Q2): [64-95], BE(Q3): [96-127]\n");
-        printf("  Dynamic pool: [128-191]\n\n");
-        
-        // Test each queue type with sufficient packets to potentially trigger dynamic
-        for (int q = 0; q < 4; q++) {
-            printf("[Queue %d: %s] Sending 40 packets...\n", q, names[q]);
-            
-            int wrong_static_range = 0;
-            
-            for (int i = 0; i < 40; i++) {
-                char msg[64];
-                snprintf(msg, sizeof(msg), "%s_PKT_%03d", names[q], i);
-                
-                int ret = artivm_enqueue_smart_ex(q, msg, strlen(msg)+1,
-                                                  types[q], 0);
-                
-                if (ret >= 0) {
-                    total_sent[q]++;
-                    if (ret > results[q]) results[q] = ret;
-                    
-                    if (ret >= ARTIVM_DYNAMIC_START_ID) {
-                        dynamic_count[q]++;
-                    } else {
-                        static_count[q]++;
-                        // Verify block is in correct static range
-                        if (ret < static_start[q] || ret > static_end[q]) {
-                            wrong_static_range++;
-                        }
-                    }
-                }
-            }
-            
-            printf("  Sent: %d, Static: %d (range [%d-%d]), Dynamic: %d\n", 
-                   total_sent[q], static_count[q], static_start[q], static_end[q], dynamic_count[q]);
-            
-            if (wrong_static_range > 0) {
-                printf("  ⚠️ WARNING: %d blocks outside expected static range\n", wrong_static_range);
-            }
-            
-            // Critical check: RT/HR should NEVER use dynamic
-            if ((q == ARTIVM_Q_RT || q == ARTIVM_Q_HR) && dynamic_count[q] > 0) {
-                printf("  ❌ CRITICAL: %s used %d dynamic blocks (MUST be 0)!\n", 
-                       names[q], dynamic_count[q]);
-                pass = 0;
-            }
-            
-            // Trigger to consume before next queue
-            uint32_t trigger = (1 << 16) | 1;
-            g_mmio_ctrl->ipi_trigger = trigger;
-            usleep(30000);
-        }
-        
-        // =====================================================================
-        // STRICT TEST 2: Force HT/BE to exhaust static pool and use dynamic
-        // =====================================================================
-        printf("\n[TEST-2] Forcing HT/BE to use dynamic pool...\n");
-        printf("  Sending 50 more packets each (beyond static capacity of 32)...\n\n");
-        
-        int ht_dynamic_before = dynamic_count[ARTIVM_Q_HT];
-        int be_dynamic_before = dynamic_count[ARTIVM_Q_BE];
-        
-        for (int q = ARTIVM_Q_HT; q <= ARTIVM_Q_BE; q++) {
-            for (int i = 0; i < 50; i++) {
-                char msg[64];
-                snprintf(msg, sizeof(msg), "%s_EXTRA_%03d", names[q], i);
-                
-                int ret = artivm_enqueue_smart_ex(q, msg, strlen(msg)+1,
-                                                  types[q], 0);
-                
-                if (ret >= 0) {
-                    total_sent[q]++;
-                    if (ret > results[q]) results[q] = ret;
-                    if (ret >= ARTIVM_DYNAMIC_START_ID) {
-                        dynamic_count[q]++;
-                    } else {
-                        static_count[q]++;
-                    }
-                }
-            }
-            
-            // Trigger to consume
-            uint32_t trigger = (1 << 16) | 1;
-            g_mmio_ctrl->ipi_trigger = trigger;
-            usleep(30000);
-        }
-        
-        int ht_dynamic_new = dynamic_count[ARTIVM_Q_HT] - ht_dynamic_before;
-        int be_dynamic_new = dynamic_count[ARTIVM_Q_BE] - be_dynamic_before;
-        
-        printf("  HT: Used %d additional dynamic blocks\n", ht_dynamic_new);
-        printf("  BE: Used %d additional dynamic blocks\n", be_dynamic_new);
-        
-        // Verify HT/BE actually CAN use dynamic (confirms the mechanism works)
-        int ht_be_can_use_dynamic = (dynamic_count[ARTIVM_Q_HT] > 0 || dynamic_count[ARTIVM_Q_BE] > 0);
-        
-        // =====================================================================
-        // STRICT Summary Table
-        // =====================================================================
-        printf("\n[SUMMARY TABLE]\n");
-        printf("  ╔════════╤═══════════╤═══════════╤══════════╤══════════════════╗\n");
-        printf("  ║ Queue  │ Total Sent│ Static    │ Dynamic  │ Isolation Check  ║\n");
-        printf("  ╠════════╪═══════════╪═══════════╪══════════╪══════════════════╣\n");
-        printf("  ║ RT(Q0) │ %9d │ %9d │ %8d │ %s ║\n", 
-               total_sent[0], static_count[0], dynamic_count[0], 
-               dynamic_count[0] == 0 ? "✓ PASS        " : "✗ FAIL        ");
-        printf("  ║ HR(Q1) │ %9d │ %9d │ %8d │ %s ║\n", 
-               total_sent[1], static_count[1], dynamic_count[1], 
-               dynamic_count[1] == 0 ? "✓ PASS        " : "✗ FAIL        ");
-        printf("  ║ HT(Q2) │ %9d │ %9d │ %8d │ %s ║\n", 
-               total_sent[2], static_count[2], dynamic_count[2], 
-               dynamic_count[2] >= 0 ? "✓ PASS (>=0)  " : "N/A           ");
-        printf("  ║ BE(Q3) │ %9d │ %9d │ %8d │ %s ║\n", 
-               total_sent[3], static_count[3], dynamic_count[3], 
-               dynamic_count[3] >= 0 ? "✓ PASS (>=0)  " : "N/A           ");
-        printf("  ╚════════╧═══════════╧═══════════╧══════════╧══════════════════╝\n");
-        
-        printf("\n╔═══════════════════════════════════════════════════════════════╗\n");
-        if (pass && (dynamic_count[0] == 0) && (dynamic_count[1] == 0)) {
-            printf("║  ✅ PASS: Resource pool isolation verified                    ║\n");
-            printf("║  - RT static-only: YES (%d blocks, 0 dynamic)             ║\n", static_count[0]);
-            printf("║  - HR static-only: YES (%d blocks, 0 dynamic)             ║\n", static_count[1]);
-            if (ht_be_can_use_dynamic) {
-                printf("║  - HT/BE dynamic borrowing: ENABLED                          ║\n");
-            } else {
-                printf("║  - HT/BE dynamic borrowing: NOT TRIGGERED (low load)         ║\n");
-            }
-        } else {
-            printf("║  ❌ FAIL: Resource pool isolation violated                   ║\n");
-            if (dynamic_count[0] > 0)
-                printf("║  Reason: RT used %d dynamic blocks (MUST be 0)            ║\n", dynamic_count[0]);
-            if (dynamic_count[1] > 0)
-                printf("║  Reason: HR used %d dynamic blocks (MUST be 0)            ║\n", dynamic_count[1]);
-        }
-        printf("╚═══════════════════════════════════════════════════════════════╝\n");
+        for (int q = 0; q < ARTIVM_NUM_QUEUES; ++q)
+            if (check_pool_burst(q, ARTIVM_BLOCKS_PER_Q + 10))
+                return pool_verdict("Pool isolation", 1);
+        return pool_verdict("Pool isolation", 0);
     }
-    
-    // ========================================================================
-    // TEST: Two-Layer Scheduling Priority (test_priority)
-    // Validates: RT/HR are always processed before HT/BE
-    // ========================================================================
+
     // ========================================================================
     // TEST: Two-Layer Scheduling Priority (test_priority) - STRICT VERSION
     // Validates: RT/HR are always processed before HT/BE
@@ -2791,201 +2282,10 @@ int main(int argc, char *argv[]) {
         ewma_test_end:;
     }
     
-    // ========================================================================
-    // TEST: Dynamic Pool Concurrent Access (test_concurrent) - STRICT VERSION
-    // Validates: Atomic CAS prevents race conditions in bitmap allocation
-    // ========================================================================
-    if (argc > 1 && strcmp(argv[1], "test_concurrent") == 0) {
-        printf("╔═══════════════════════════════════════════════════════════════╗\n");
-        printf("║   Dynamic Pool Concurrent Access Test (STRICT) - Lock-Free   ║\n");
-        printf("╚═══════════════════════════════════════════════════════════════╝\n");
-        printf("Verifying: CAS-based bitmap allocation is correct and safe.\n\n");
-        
-        int pass = 1;
-        
-        // =====================================================================
-        // STRICT TEST 1: Bitmap Allocation Correctness
-        // Reset pool, allocate all blocks, verify no duplicates
-        // =====================================================================
-        printf("[TEST-1] Bitmap Allocation Correctness\n");
-        
-        if (artivm_drain_queues()) return 1;
-        usleep(10000);
-        
-        // Track all allocations
-        uint8_t block_allocated[256] = {0};  // bitmap of all block IDs seen
-        int static_count = 0;
-        int dynamic_count = 0;
-        int duplicate_count = 0;
-        int error_count = 0;
-        
-        // FIX: Allocate in batches with consumption between batches.
-        // Without consumption, after 32 static + 63 ring slots, the ring buffer wraps
-        // and head % BLOCKS_PER_Q reuses block IDs that haven't been freed yet.
-        // This is NOT a CAS bug - it's expected ring buffer behavior.
-        printf("  Allocating 120 blocks in batches (with FreeRTOS consumption)...\n");
-        
-        for (int i = 0; i < 120; i++) {
-            char msg[64];
-            snprintf(msg, sizeof(msg), "CAS_TEST_%03d", i);
-            
-            // Trigger FreeRTOS consumption every 30 packets to free blocks
-            if (i > 0 && i % 30 == 0) {
-                uint32_t t = (1 << 16) | 1;
-                g_mmio_ctrl->ipi_trigger = t;
-                usleep(10000); // 10ms for FreeRTOS to consume and free
-                // After consumption, clear tracking since blocks are recycled
-                memset(block_allocated, 0, sizeof(block_allocated));
-            }
-            
-            // Use HT queue (can access both static and dynamic pools)
-            int ret = artivm_enqueue_smart_ex(ARTIVM_Q_HT, msg, strlen(msg)+1,
-                                              ARTIVM_TRAFFIC_HT, 0);
-            
-            if (ret >= 0 && ret < 256) {
-                // Check for duplicate allocation
-                if (block_allocated[ret]) {
-                    printf("  ❌ DUPLICATE: Block %d allocated twice (at iteration %d)!\n", ret, i);
-                    duplicate_count++;
-                    pass = 0;
-                }
-                block_allocated[ret] = 1;
-                
-                if (ret >= ARTIVM_DYNAMIC_START_ID) {
-                    dynamic_count++;
-                } else {
-                    static_count++;
-                }
-            } else if (ret < 0) {
-                // Expected after pool exhaustion
-                error_count++;
-            }
-        }
-        
-        printf("  Static blocks allocated: %d (HT range: 64-95, expected ~32)\n", static_count);
-        printf("  Dynamic blocks allocated: %d (range: 128-191, expected up to 64)\n", dynamic_count);
-        printf("  Allocation errors (pool full): %d\n", error_count);
-        printf("  Duplicate allocations: %d (MUST be 0)\n", duplicate_count);
-        
-        if (duplicate_count > 0) {
-            printf("  ❌ FAIL: CAS allocation produced duplicates!\n");
-        } else {
-            printf("  ✓ No duplicates detected in serial allocation\n");
-        }
-        
-        // =====================================================================
-        // STRICT TEST 2: Bitmap State Verification
-        // Directly read bitmap and verify bit count matches allocation count
-        // =====================================================================
-        printf("\n[TEST-2] Bitmap State Verification\n");
-        
-        __asm__ volatile("dsb sy" ::: "memory");
-        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
-            __asm__ volatile("dc civac, %0" :: "r" (&g_meta->dynamic_bitmap[w]) : "memory");
-        }
-        __asm__ volatile("dsb sy" ::: "memory");
-        
-        int bits_set = 0;
-        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
-            bits_set += __builtin_popcountll(g_meta->dynamic_bitmap[w]);
-        }
-        
-        printf("  Dynamic bitmap bits set: %d (expected: %d)\n", bits_set, dynamic_count);
-        
-        if (bits_set != dynamic_count) {
-            printf("  ⚠️ WARNING: Bitmap state mismatch (may be timing issue)\n");
-        } else {
-            printf("  ✓ Bitmap state matches allocation count\n");
-        }
-        
-        // =====================================================================
-        // STRICT TEST 3: Free and Re-allocate Cycle
-        // Trigger FreeRTOS to consume, verify blocks are properly freed
-        // =====================================================================
-        printf("\n[TEST-3] Free/Re-allocate Cycle\n");
-        
-        // Trigger consumption
-        uint32_t trigger = (1 << 16) | 1;
-        g_mmio_ctrl->ipi_trigger = trigger;
-        printf("  Triggered FreeRTOS to process and free blocks...\n");
-        usleep(100000);  // 100ms
-        
-        // Read bitmap again
-        __asm__ volatile("dsb sy" ::: "memory");
-        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
-            __asm__ volatile("dc civac, %0" :: "r" (&g_meta->dynamic_bitmap[w]) : "memory");
-        }
-        __asm__ volatile("dsb sy" ::: "memory");
-        
-        int bits_after_free = 0;
-        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
-            bits_after_free += __builtin_popcountll(g_meta->dynamic_bitmap[w]);
-        }
-        
-        printf("  Dynamic bitmap bits after consumption: %d (was %d)\n", bits_after_free, bits_set);
-        
-        int blocks_freed = bits_set - bits_after_free;
-        if (blocks_freed > 0) {
-            printf("  ✓ FreeRTOS freed %d dynamic blocks\n", blocks_freed);
-        } else {
-            printf("  ⚠️ No blocks freed (FreeRTOS may still be processing)\n");
-        }
-        
-        // Re-allocate test
-        memset(block_allocated, 0, sizeof(block_allocated));  // Reset tracking
-        int realloc_count = 0;
-        int realloc_dup = 0;
-        
-        for (int i = 0; i < 30; i++) {
-            char msg[64];
-            snprintf(msg, sizeof(msg), "REALLOC_%03d", i);
-            
-            int ret = artivm_enqueue_smart_ex(ARTIVM_Q_HT, msg, strlen(msg)+1,
-                                              ARTIVM_TRAFFIC_HT, 0);
-            if (ret >= 0 && ret < 256) {
-                if (block_allocated[ret]) {
-                    printf("  ❌ REALLOC DUPLICATE: Block %d at iteration %d\n", ret, i);
-                    realloc_dup++;
-                    pass = 0;
-                }
-                block_allocated[ret] = 1;
-                realloc_count++;
-            }
-        }
-        
-        printf("  Re-allocated: %d blocks (duplicates: %d)\n", realloc_count, realloc_dup);
-        
-        // =====================================================================
-        // STRICT TEST 4: Cross-VM Safety Note
-        // =====================================================================
-        printf("\n[TEST-4] Cross-VM Safety Analysis\n");
-        printf("  Note: True multi-threaded concurrency cannot be tested in single process.\n");
-        printf("  CAS-based safety is verified by:\n");
-        printf("    1. Code inspection: artivm_alloc_dynamic() uses __atomic_compare_exchange_n\n");
-        printf("    2. No duplicates in serial rapid allocation (verified above)\n");
-        printf("    3. FreeRTOS dequeue uses matching CAS for free (artivm_free_dynamic)\n");
-        printf("  For full validation: Run simultaneous loads from Linux+FreeRTOS.\n");
-        
-        // =====================================================================
-        // FINAL VERDICT
-        // =====================================================================
-        printf("\n╔═══════════════════════════════════════════════════════════════╗\n");
-        if (pass && duplicate_count == 0 && realloc_dup == 0) {
-            printf("║  ✅ PASS: Dynamic pool CAS mechanism verified                 ║\n");
-            printf("║  - Allocation correctness: NO DUPLICATES                      ║\n");
-            printf("║  - Bitmap state: CONSISTENT                                   ║\n");
-            printf("║  - Free/realloc cycle: %d freed, %d reallocated          ║\n", 
-                   blocks_freed, realloc_count);
-        } else {
-            printf("║  ❌ FAIL: Dynamic pool CAS mechanism has issues              ║\n");
-            if (duplicate_count > 0)
-                printf("║  - Allocation duplicates: %d (race condition!)            ║\n", duplicate_count);
-            if (realloc_dup > 0)
-                printf("║  - Realloc duplicates: %d (free/alloc race!)              ║\n", realloc_dup);
-        }
-        printf("╚═══════════════════════════════════════════════════════════════╝\n");
-    }
-    
+    if (argc > 1 && strcmp(argv[1], "test_concurrent") == 0)
+        return pool_verdict("CAS mechanism exercised by HT/BE allocation and guest returns",
+                            check_pool_reuse());
+
     // ========================================================================
     // BENCHMARK: Performance Baseline (bench)
     // Measures: Throughput, latency distribution, resource utilization
@@ -3140,7 +2440,7 @@ int main(int argc, char *argv[]) {
         printf("  test_isolation - Resource pool isolation (RT/HR vs HT/BE)\n");
         printf("  test_priority  - Two-layer scheduling priority\n");
         printf("  test_ewma      - EWMA adaptive weight adjustment\n");
-        printf("  test_concurrent- Dynamic pool concurrent access (CAS)\n");
+        printf("  test_concurrent - HT/BE borrow, return and reuse\n");
         printf("\n[Performance]\n");
         printf("  bench          - Performance benchmark (throughput/latency)\n");
         printf("  wrr            - WRR scheduling ratio verification\n");
