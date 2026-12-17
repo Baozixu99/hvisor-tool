@@ -179,12 +179,16 @@ int artivm_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
     volatile ArtivmQueue *q = &g_meta->queues[prio];
     uint16_t next_head = (q->info.head + 1) % ARTIVM_DESC_PER_Q;
 
-    // Check Static Reserve (Ring Buffer Full?)
-    int is_full = (next_head == q->info.tail);
+    // A borrowed block still needs a descriptor. Publishing head == tail
+    // would hide every pending entry from the receiver, including its loans.
+    uint16_t tail = q->info.tail;
+    int is_full = (next_head == tail);
+    if (is_full && ARTIVM_CAN_USE_DYNAMIC(type))
+        return -1;
     uint16_t block_id = 0xFFFF;
     
     // Calculate current static pool usage for this queue
-    int used = (q->info.head - q->info.tail + ARTIVM_DESC_PER_Q) % ARTIVM_DESC_PER_Q;
+    int used = (q->info.head - tail + ARTIVM_DESC_PER_Q) % ARTIVM_DESC_PER_Q;
 
     // --- Try Static Pool First (All traffic types) ---
     if (!is_full && used < ARTIVM_BLOCKS_PER_Q) {
