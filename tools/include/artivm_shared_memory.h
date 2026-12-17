@@ -1,11 +1,12 @@
 #ifndef _ARTIVM_SHARED_MEMORY_H_
 #define _ARTIVM_SHARED_MEMORY_H_
 
+#include <stddef.h>
 #include <stdint.h>
 #include "artivm_layout.h"
 
 // ============================================================================
-// ARTIVM Memory Constants (Frozen Architecture - 4 Queues = 4 Semantics)
+// ARTIVM Memory Constants
 // ============================================================================
 #define ARTIVM_BLOCK_SIZE       4096        // 4KB per Block
 #define ARTIVM_TOTAL_BLOCKS     240         // 960KB Data (Fits in 1MB total with Meta)
@@ -23,8 +24,8 @@
 
 // Layer 2: Dynamic Shared Pool (Remaining after static)
 #define ARTIVM_DYNAMIC_BLOCKS   120         // 240 - 120 = 120 blocks
-#define ARTIVM_DYNAMIC_START_ID 120         // Dynamic blocks are IDs 120-239
-#define ARTIVM_BITMAP_WORDS     1           // 64 bits / 64 bits = 1 word
+#define ARTIVM_DYNAMIC_START_ID 120         // Reserved IDs 120-239, one bitmap word tracks 120-183
+#define ARTIVM_BITMAP_WORDS     1           // 64 usable dynamic blocks
 
 // Traffic Types for Semantic Mapping
 #define ARTIVM_TRAFFIC_RT       0  // Real-Time (Overwrite)
@@ -49,27 +50,16 @@ typedef struct {
 } __attribute__((aligned(4096), packed)) ArtivmBlock;
 
 // 2. Queue Header (Static Cyclic Buffer Metadata)
-// Each queue manages its own static blocks [0-15] locally implicitly
-// e.g., Queue 0 has blocks 0-15, Queue 1 has 16-31...
 typedef struct {
-    volatile uint16_t head;      // Write Index (0 - 65535, mask with 15)
-    volatile uint16_t tail;      // Read Index
-    // Note: We don't store block IDs here because they are fixed for Static Layer
-    // But for "Entry", we need to point to either Static or Dynamic block
+    volatile uint16_t head;      // Producer index in the descriptor ring
+    volatile uint16_t tail;      // Consumer index in the descriptor ring
 } __attribute__((aligned(64))) ArtivmQueueHeader;
 
-// 3. Queue Entry (Descriptor)
-// This is NOT stored in the Block. This is stored in a separate small descriptor ring?
-// Wait, to keep it simple and consistent with "Block" management:
-// We can use the first few bytes of the Block as the metadata header?
-// OR, we maintain a separate Descriptor Ring in the Metadata Region.
-// Let's use Separate Descriptor Ring for efficient scanning.
-
-// Increased to 64 to ensure WRR scheduler has enough packets to demonstrate weight ratio.
+// Each queue has 30 static blocks and a separate ring of 64 descriptors.
 #define ARTIVM_DESC_PER_Q   64
 
 typedef struct {
-    volatile uint16_t block_id; // 0-255 (0xFFFF = Invalid)
+    volatile uint16_t block_id; // 0-239 (0xFFFF = Invalid)
     uint16_t len;               // Data length
     uint8_t  type;              // Traffic Type
     uint8_t  flags;             // Bit 0: Is_Dynamic
@@ -170,33 +160,23 @@ typedef struct {
     
 } __attribute__((aligned(4096))) ArtivmMeta; // 4KB aligned for Metadata
 
-// 5. Root Structure
+// The first 16 KiB of the 1 MiB mapping are reserved for metadata.
+#define ARTIVM_META_SIZE        0x4000
+#define ARTIVM_DATA_OFFSET      ARTIVM_META_SIZE
+
 typedef struct {
-    ArtivmMeta meta;        // Metadata at start
-    // Padding to 4KB or appropriate offset? 
-    // Let's put Blocks at a fixed offset, e.g., 16KB offset, to leave room for meta
-    uint8_t reserved[0x4000 - sizeof(ArtivmMeta)];
-    
-    // Data Blocks Region
-    // This starts at offset 0x4000 (16KB)
-    // Size: 256 * 256 = 64KB... wait, total size is 64KB?
-    // If Total is 64KB, we can't have 64KB blocks + Metadata.
-    // ADJUSTMENT: Total Size 64KB INCLUDES Metadata.
-    
-    // RE-CALCULATION for 64KB Total:
-    // Metadata Size ~= 8 * 32 * 8 bytes + bitmap ~= 2KB + overhead.
-    // Let's reserve 4KB for Metadata.
-    // Remaining 60KB for Blocks.
-    // 60KB / 256B = 240 Blocks.
-    // Static: 8 Q * 14 blocks = 112 blocks.
-    // Dynamic: 128 blocks (32KB).
-    // Total 240 blocks fit.
-    
-    ArtivmBlock blocks[0]; // Flexible array, pointing to 0x4000
+    ArtivmMeta meta;
+    uint8_t reserved[ARTIVM_META_SIZE - sizeof(ArtivmMeta)];
+    ArtivmBlock blocks[];
 } ArtivmSharedLayout;
 
-// Helper Macros
-#define ARTIVM_META_SIZE        0x4000      // 16KB reserved for Meta (Generous)
-#define ARTIVM_DATA_OFFSET      ARTIVM_META_SIZE
+_Static_assert(sizeof(ArtivmMeta) == 4096, "ARTIVM metadata size");
+_Static_assert(sizeof(ArtivmQueue) == 448, "ARTIVM queue size");
+_Static_assert(offsetof(ArtivmMeta, queues) == 64, "ARTIVM queue offset");
+_Static_assert(offsetof(ArtivmMeta, stats) == 1856, "ARTIVM stats offset");
+_Static_assert(offsetof(ArtivmMeta, ack_ring) == 2048, "ARTIVM ACK offset");
+_Static_assert(offsetof(ArtivmSharedLayout, blocks) == ARTIVM_DATA_OFFSET, "ARTIVM data offset");
+_Static_assert(ARTIVM_DATA_OFFSET + ARTIVM_TOTAL_BLOCKS * sizeof(ArtivmBlock)
+               <= ARTIVM_TOTAL_SIZE, "ARTIVM blocks exceed mapping");
 
 #endif // _ARTIVM_SHARED_MEMORY_H_

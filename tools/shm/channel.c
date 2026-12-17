@@ -16,7 +16,7 @@
 #include "shm/msgqueue.h"
 #include "hvisor.h"
 #include "shm/time_utils.h"
-#include "shm/precision_timer.h"
+#include "precision_timer.h"
 #include "shm/hyperamp_ctrl.h"  // MMIO 控制区定义
 /* 通道初始化只能由一个任务(线程)完成 */
 // TODO: for multi-task, add lock

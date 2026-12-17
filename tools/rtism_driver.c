@@ -10,9 +10,8 @@
 #include <time.h>
 
 #include "hvisor.h"
-#include "shm/rtism_shared_memory.h"
-#include "shm/msgqueue.h"  // For AmpMsgQueue struct, ops
-#include "shm/precision_timer.h"  // High-precision ARM64 timer
+#include "rtism_shared_memory.h"
+#include "precision_timer.h"  // High-precision ARM64 timer
 #include "rtism_lpa.h"
 #include "artivm_doorbell.h"
 
@@ -30,7 +29,7 @@ static void device_memcpy(volatile void *dst, const void *src, size_t len) {
 #define HVISOR_DRIVE "/dev/hvisor"
 
 static struct ArtivmCtrl* rtism_mmio_ctrl = NULL;
-static struct AmpMsgQueue* rtism_queues[RTISM_NUM_PRIORITIES]; // Virtual Addresses
+static RtismMsgQueue* rtism_queues[RTISM_NUM_PRIORITIES]; // Virtual Addresses
 static int mem_fd = -1;
 static int hvisor_fd = -1;  // For legacy ioctl interrupt injection
 
@@ -58,7 +57,7 @@ int rtism_init() {
     // Each Queue Size: RTISM_QUEUE_SIZE (8192 bytes)
     for (int i = 0; i < RTISM_NUM_PRIORITIES; i++) {
         unsigned long pa = RTISM_GET_QUEUE_PADDR(i);
-        rtism_queues[i] = (struct AmpMsgQueue*)mmap(NULL, RTISM_QUEUE_SIZE,
+        rtism_queues[i] = (RtismMsgQueue*)mmap(NULL, RTISM_QUEUE_SIZE,
                                                     PROT_READ | PROT_WRITE, MAP_SHARED,
                                                     mem_fd, pa);
         if (rtism_queues[i] == MAP_FAILED) {
@@ -68,9 +67,9 @@ int rtism_init() {
 
         // Initialize Queue Header if not already initialized
         // (Assuming simple init logic, or check mark)
-        if (rtism_queues[i]->working_mark != INIT_MARK_INITIALIZED) {
+        if (rtism_queues[i]->working_mark != RTISM_INITIALIZED) {
              rtism_queues[i]->buf_size = 128; // Example size
-             rtism_queues[i]->working_mark = INIT_MARK_INITIALIZED;
+             rtism_queues[i]->working_mark = RTISM_INITIALIZED;
              rtism_queues[i]->empty_h = 0;
              rtism_queues[i]->wait_h = 0;
              rtism_queues[i]->proc_ing_h = 0;
@@ -91,7 +90,7 @@ int rtism_init() {
 int rtism_enqueue_flow(int priority, void* data, int len, int service_id) {
     if (priority < 0 || priority >= RTISM_NUM_PRIORITIES) return -1;
     
-    struct AmpMsgQueue* queue = rtism_queues[priority];
+    RtismMsgQueue* queue = rtism_queues[priority];
     
     // Use priority-based offset to isolate data regions for each queue
     int data_offset = priority * 0x10000;

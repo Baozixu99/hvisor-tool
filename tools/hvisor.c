@@ -36,7 +36,7 @@
 #include "shm/addr.h"
 #include "shm/config/config_addr.h"
 #include "shm/time_utils.h"
-#include "shm/precision_timer.h"  // 高精度 ARM64 计时器
+#include "precision_timer.h"  // 高精度 ARM64 计时器
 #include "hyper_amp_qos.h"  // QoS模块
 #include "hyperamp_client.h"  // HyperAMP 优化客户端
 

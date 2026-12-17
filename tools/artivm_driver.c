@@ -10,7 +10,7 @@
 #include "hvisor.h"
 #include "artivm_shared_memory.h"
 #include "artivm_doorbell.h"
-#include "shm/precision_timer.h"  // ARM64 hardware counter (low-overhead)
+#include "precision_timer.h"  // ARM64 hardware counter (low-overhead)
 
 // ============================================================================
 // Global State
