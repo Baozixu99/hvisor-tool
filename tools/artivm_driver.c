@@ -155,9 +155,21 @@ int artivm_init(void) {
     return 0;
 }
 
-// ----------------------------------------------------------------------------
-// Core Logic: Smart Allocation (TA-DLRP)
-// ----------------------------------------------------------------------------
+// The 64-slot descriptor ring and 30-block static pool wrap independently.
+// Live static IDs follow FIFO order. Continue after the newest static ID,
+// skipping borrowed descriptors. At most 29 entries remain on this path.
+static uint16_t artivm_next_static(const volatile ArtivmQueue *q, int prio,
+                                  uint16_t head, int used) {
+    const unsigned base = prio * ARTIVM_BLOCKS_PER_Q;
+    for (int i = 1; i <= used; ++i) {
+        int slot = (head + ARTIVM_DESC_PER_Q - i) % ARTIVM_DESC_PER_Q;
+        uint16_t id = q->descs[slot].block_id;
+        if (id < ARTIVM_DYNAMIC_START_ID)
+            return base + (id + 1) % ARTIVM_BLOCKS_PER_Q;
+    }
+    return base + head % ARTIVM_BLOCKS_PER_Q;
+}
+
 // Core Logic: Semantic-Aware Resource Allocation (Frozen Architecture)
 // ----------------------------------------------------------------------------
 // Resource Access Policy (Frozen):
@@ -174,7 +186,8 @@ int artivm_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
     }
 
     volatile ArtivmQueue *q = &g_meta->queues[prio];
-    uint16_t next_head = (q->info.head + 1) % ARTIVM_DESC_PER_Q;
+    uint16_t head = q->info.head;
+    uint16_t next_head = (head + 1) % ARTIVM_DESC_PER_Q;
 
     // A borrowed block still needs a descriptor. Publishing head == tail
     // would hide every pending entry from the receiver, including its loans.
@@ -184,13 +197,12 @@ int artivm_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
         return -1;
     uint16_t block_id = 0xFFFF;
     
-    // Calculate current static pool usage for this queue
-    int used = (q->info.head - tail + ARTIVM_DESC_PER_Q) % ARTIVM_DESC_PER_Q;
+    // The borrowing threshold is the backlog, including pending loans.
+    int used = (head - tail + ARTIVM_DESC_PER_Q) % ARTIVM_DESC_PER_Q;
 
     // --- Try Static Pool First (All traffic types) ---
     if (!is_full && used < ARTIVM_BLOCKS_PER_Q) {
-        int static_idx = (prio * ARTIVM_BLOCKS_PER_Q) + (q->info.head % ARTIVM_BLOCKS_PER_Q);
-        block_id = static_idx;
+        block_id = artivm_next_static(q, prio, head, used);
     } else {
         is_full = 1;  // Static pool exhausted
     }
@@ -210,8 +222,8 @@ int artivm_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
             q->info.tail = (q->info.tail + 1) % ARTIVM_DESC_PER_Q;
             
             // Recalculate and use static block
-            used = (q->info.head - q->info.tail + ARTIVM_DESC_PER_Q) % ARTIVM_DESC_PER_Q;
-            block_id = (prio * ARTIVM_BLOCKS_PER_Q) + (q->info.head % ARTIVM_BLOCKS_PER_Q);
+            used = (head - q->info.tail + ARTIVM_DESC_PER_Q) % ARTIVM_DESC_PER_Q;
+            block_id = artivm_next_static(q, prio, head, used);
             // NOTE: RT NEVER uses dynamic pool - this is critical for WCRT guarantee
         }
         // ============================================================
@@ -239,14 +251,14 @@ int artivm_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
                 __asm__ volatile("dc civac, %0" :: "r" (&q->info) : "memory");
                 __asm__ volatile("dsb sy" ::: "memory");
                 
-                used = (q->info.head - q->info.tail + ARTIVM_DESC_PER_Q) % ARTIVM_DESC_PER_Q;
-                next_head = (q->info.head + 1) % ARTIVM_DESC_PER_Q;
-                is_full = (next_head == q->info.tail) || (used >= ARTIVM_BLOCKS_PER_Q);
+                tail = q->info.tail;
+                used = (head - tail + ARTIVM_DESC_PER_Q) % ARTIVM_DESC_PER_Q;
+                is_full = (used >= ARTIVM_BLOCKS_PER_Q);
                 
                 retries++;
                 if (retries > 500000) return -2;  // Timeout (~50ms real time)
             }
-            block_id = (prio * ARTIVM_BLOCKS_PER_Q) + (q->info.head % ARTIVM_BLOCKS_PER_Q);
+            block_id = artivm_next_static(q, prio, head, used);
             // NOTE: HR NEVER uses dynamic pool - this is critical for blocking guarantee
         }
         // ============================================================
@@ -285,14 +297,14 @@ int artivm_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
     __asm__ volatile("dsb sy" ::: "memory");
 
     // Update Descriptor
-    q->descs[q->info.head].block_id = block_id;
-    q->descs[q->info.head].len = len;
-    q->descs[q->info.head].type = type;
-    q->descs[q->info.head].flags = (block_id >= ARTIVM_DYNAMIC_START_ID) ? 1 : 0; // IsDynamic
+    q->descs[head].block_id = block_id;
+    q->descs[head].len = len;
+    q->descs[head].type = type;
+    q->descs[head].flags = (block_id >= ARTIVM_DYNAMIC_START_ID) ? 1 : 0; // IsDynamic
     
     // [CACHE FIX] Clean descriptor to ensure FreeRTOS sees it
     __asm__ volatile("dsb sy" ::: "memory");
-    uint64_t desc_addr = (uint64_t)&q->descs[q->info.head];
+    uint64_t desc_addr = (uint64_t)&q->descs[head];
     __asm__ volatile("dc cvac, %0" :: "r" (desc_addr) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
     
