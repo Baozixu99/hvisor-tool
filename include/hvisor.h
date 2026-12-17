@@ -78,7 +78,8 @@ typedef struct ioctl_zone_list_args zone_list_args_t;
 
 #define HVISOR_ZONE_M_ALLOC _IOW(1, 7, kmalloc_info_t *)
 #define HVISOR_ZONE_M_FREE _IOW(1, 8, kmalloc_info_t *)
-#define HVISOR_SHM_SIGNAL _IOW(1, 10, shm_args_t *)
+/* RTISM clients pass the raw command number to ioctl. */
+#define HVISOR_SHM_SIGNAL 10
 
 
 // Hypercall definitions
@@ -101,7 +102,7 @@ typedef struct ioctl_zone_list_args zone_list_args_t;
 #endif
 #define HVISOR_HC_GET_EFI_SYSTEM_TABLE 8
 #define HVISOR_HC_SET_EFI_CMDLINE 9
-#define HVISOR_SHM_SIGNAL 10
+#define HVISOR_HC_SHM_SIGNAL 10
 
 
 #ifdef LOONGARCH64

@@ -14,6 +14,7 @@
 #include "shm/msgqueue.h"  // For AmpMsgQueue struct, ops
 #include "shm/precision_timer.h"  // High-precision ARM64 timer
 #include "rtism_lpa.h"
+#include "artivm_doorbell.h"
 
 // Device-safe memory copy (avoids NEON/SIMD instructions that cause Bus Error on uncached memory)
 static void device_memcpy(volatile void *dst, const void *src, size_t len) {
@@ -25,19 +26,10 @@ static void device_memcpy(volatile void *dst, const void *src, size_t len) {
     __asm__ volatile("dmb sy" ::: "memory");
 }
 
-// Reusing HyperAMP definitions
 #define MEM_DRIVE "/dev/mem"
 #define HVISOR_DRIVE "/dev/hvisor"
 
-// MMIO Control Region (Same as HyperAMP)
-#define HYPERAMP_CTRL_PA    0x6e410000
-#define HYPERAMP_CTRL_SIZE  64
-struct HyperAMPCtrl {
-    uint32_t ipi_trigger;
-    uint32_t reserved[15];
-};
-
-static struct HyperAMPCtrl* rtism_mmio_ctrl = NULL;
+static struct ArtivmCtrl* rtism_mmio_ctrl = NULL;
 static struct AmpMsgQueue* rtism_queues[RTISM_NUM_PRIORITIES]; // Virtual Addresses
 static int mem_fd = -1;
 static int hvisor_fd = -1;  // For legacy ioctl interrupt injection
@@ -53,9 +45,9 @@ int rtism_init() {
     }
 
     // Map MMIO Control
-    rtism_mmio_ctrl = (struct HyperAMPCtrl*)mmap(NULL, HYPERAMP_CTRL_SIZE, 
+    rtism_mmio_ctrl = (struct ArtivmCtrl*)mmap(NULL, ARTIVM_CTRL_SIZE,
                                                  PROT_READ | PROT_WRITE, MAP_SHARED, 
-                                                 mem_fd, HYPERAMP_CTRL_PA);
+                                                 mem_fd, ARTIVM_CTRL_PA);
     if (rtism_mmio_ctrl == MAP_FAILED) {
         perror("[RTISM] Failed to map MMIO");
         return -1;
@@ -130,7 +122,7 @@ int rtism_enqueue_flow(int priority, void* data, int len, int service_id) {
 // Trigger IRQ separately — uses legacy ioctl path (original RTISM baseline)
 void rtism_trigger_irq(int service_id) {
     uint32_t target_zone = 1;
-    // === Original MMIO optimized path (ARTISM innovation, commented out for baseline) ===
+    // === Original MMIO optimized path (ARTIVM innovation, commented out for baseline) ===
     // uint32_t packed = (target_zone << 16) | (service_id & 0xFFFF);
     // __asm__ volatile ("dmb sy" ::: "memory");
     // rtism_mmio_ctrl->ipi_trigger = packed;
@@ -314,7 +306,7 @@ int main(int argc, char* argv[]) {
         for (int q_idx = 0; q_idx < 4; q_idx++) {
             int q = test_qs[q_idx];
             
-            // ---- Warmup phase (5 probes, discard) ---- matches ARTISM methodology
+            // ---- Warmup phase (5 probes, discard) ---- matches ARTIVM methodology
             for (int w = 0; w < 5; w++) {
                 uint8_t wm[64];
                 memset(wm, 'W', 64);
@@ -529,7 +521,7 @@ int main(int argc, char* argv[]) {
         // CSV header
         printf("method,seq,latency_ns\n");
         
-        // --- Phase 1: MMIO Doorbell (ARTISM optimized path) ---
+        // --- Phase 1: MMIO Doorbell (ARTIVM optimized path) ---
         // Warm up MMIO path
         uint32_t packed = (target_zone << 16) | (1 & 0xFFFF);
         __asm__ volatile("dmb sy" ::: "memory");

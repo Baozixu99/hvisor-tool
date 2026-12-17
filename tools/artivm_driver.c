@@ -8,41 +8,32 @@
 #include <stdint.h>
 #include <math.h>  // For sqrt() in statistical analysis
 #include "hvisor.h"
-#include "shm/artism_shared_memory.h"
-#include "shm/spinlock.h"
+#include "artivm_shared_memory.h"
+#include "artivm_doorbell.h"
 #include "shm/precision_timer.h"  // ARM64 hardware counter (low-overhead)
 
 // ============================================================================
 // Global State
 // ============================================================================
 static int mem_fd = -1;
-static ArtismSharedLayout *g_artism_shm = NULL;
-static ArtismMeta *g_meta = NULL;
+static ArtivmSharedLayout *g_artivm_shm = NULL;
+static ArtivmMeta *g_meta = NULL;
 static uint8_t *g_data_region = NULL;
 
-// RTISM/HyperAMP Control Region (Reuse)
-#define HYPERAMP_CTRL_PA    0x6e410000
-#define HYPERAMP_CTRL_SIZE  64
-
-// MMIO Control Structure (Same as rtism/hyperamp)
-struct HyperAMPCtrl {
-    volatile uint32_t ipi_trigger;    // offset 0x00: write (zone_id<<16 | service_id) to trigger IRQ
-    uint32_t reserved[15];
-};
-static struct HyperAMPCtrl *g_mmio_ctrl = NULL;
+static struct ArtivmCtrl *g_mmio_ctrl = NULL;
 
 // ----------------------------------------------------------------------------
 // Atomic Bitmap Allocator (Lock-Free CAS for Cross-VM Safety)
 // ----------------------------------------------------------------------------
-// Returns block_id (128-255) or 0xFFFF if full
+// Returns an ID covered by dynamic_bitmap, or 0xFFFF if full
 // 
 // SAFETY: Uses atomic compare-and-swap to avoid race conditions between
 // Linux (producer) and FreeRTOS (consumer) accessing the shared bitmap.
 // This is critical for HT/BE traffic which may borrow from dynamic pool.
 // ----------------------------------------------------------------------------
-static uint16_t artism_alloc_dynamic(void) {
+static uint16_t artivm_alloc_dynamic(void) {
     // Lock-free allocation using CAS loop
-    for (int w = 0; w < ARTISM_BITMAP_WORDS; w++) {
+    for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
         uint64_t old_val, new_val;
         volatile uint64_t *word_ptr = &g_meta->dynamic_bitmap[w];
         
@@ -69,7 +60,7 @@ static uint16_t artism_alloc_dynamic(void) {
                                             __ATOMIC_ACQUIRE)) {
                 // Success: we claimed this block
                 __asm__ volatile("dsb sy" ::: "memory");  // Ensure visibility
-                return ARTISM_DYNAMIC_START_ID + (w * 64) + bit;
+                return ARTIVM_DYNAMIC_START_ID + (w * 64) + bit;
             }
             // CAS failed: another allocator modified bitmap, retry this word
         } while (1);
@@ -78,10 +69,10 @@ static uint16_t artism_alloc_dynamic(void) {
     return 0xFFFF; // All words full
 }
 
-static void artism_free_dynamic(uint16_t block_id) {
-    if (block_id < ARTISM_DYNAMIC_START_ID) return; // Static block, ignore
+static void artivm_free_dynamic(uint16_t block_id) {
+    if (block_id < ARTIVM_DYNAMIC_START_ID) return; // Static block, ignore
     
-    int idx = block_id - ARTISM_DYNAMIC_START_ID;
+    int idx = block_id - ARTIVM_DYNAMIC_START_ID;
     int w = idx / 64;
     int bit = idx % 64;
     
@@ -101,69 +92,69 @@ static void artism_free_dynamic(uint16_t block_id) {
 // ----------------------------------------------------------------------------
 // Initialization
 // ----------------------------------------------------------------------------
-int artism_init(void) {
-    if (g_artism_shm) return 0; // Already init
+int artivm_init(void) {
+    if (g_artivm_shm) return 0; // Already init
 
     // Open /dev/hvisor for Shared Memory mapping
     int hvisor_fd = open("/dev/hvisor", O_RDWR | O_SYNC);
     if (hvisor_fd < 0) {
-        perror("[ARTISM] Failed to open /dev/hvisor");
+        perror("[ARTIVM] Failed to open /dev/hvisor");
         return -1;
     }
 
     // Map 64KB Shared Memory using /dev/hvisor
-    g_artism_shm = (ArtismSharedLayout *)mmap(NULL, ARTISM_TOTAL_SIZE, 
+    g_artivm_shm = (ArtivmSharedLayout *)mmap(NULL, ARTIVM_TOTAL_SIZE,
                                               PROT_READ | PROT_WRITE, MAP_SHARED, 
-                                              hvisor_fd, ARTISM_SHM_BASE_PADDR);
-    if (g_artism_shm == MAP_FAILED) {
-        perror("[ARTISM] mmap SHM failed");
+                                              hvisor_fd, ARTIVM_SHM_BASE_PADDR);
+    if (g_artivm_shm == MAP_FAILED) {
+        perror("[ARTIVM] mmap SHM failed");
         close(hvisor_fd);
         return -1;
     }
     
     close(hvisor_fd); // Done with hvisor fd
 
-    g_meta = &g_artism_shm->meta;
-    g_data_region = (uint8_t*)g_artism_shm + ARTISM_DATA_OFFSET;
+    g_meta = &g_artivm_shm->meta;
+    g_data_region = (uint8_t*)g_artivm_shm + ARTIVM_DATA_OFFSET;
     
     // Open /dev/mem for MMIO Control Region mapping
     // IMPORTANT: /dev/hvisor does NOT support MMIO region, must use /dev/mem
     mem_fd = open("/dev/mem", O_RDWR | O_SYNC);
     if (mem_fd < 0) {
-        perror("[ARTISM] Failed to open /dev/mem for MMIO");
+        perror("[ARTIVM] Failed to open /dev/mem for MMIO");
         return -1;
     }
     
     // Map MMIO Control Region for IRQ triggering
-    g_mmio_ctrl = (struct HyperAMPCtrl *)mmap(NULL, HYPERAMP_CTRL_SIZE, 
+    g_mmio_ctrl = (struct ArtivmCtrl *)mmap(NULL, ARTIVM_CTRL_SIZE,
                                                PROT_READ | PROT_WRITE, MAP_SHARED, 
-                                               mem_fd, HYPERAMP_CTRL_PA);
+                                               mem_fd, ARTIVM_CTRL_PA);
     if (g_mmio_ctrl == MAP_FAILED) {
-        perror("[ARTISM] Failed to map MMIO control");
+        perror("[ARTIVM] Failed to map MMIO control");
         close(mem_fd);
         return -1;
     }
     
     // Warmup MMIO (Trigger Page Fault to establish mapping)
-    printf("[ARTISM] Warming up MMIO region...\n");
+    printf("[ARTIVM] Warming up MMIO region...\n");
     g_mmio_ctrl->ipi_trigger = 0;
     __asm__ volatile("dmb sy" ::: "memory");
-    printf("[ARTISM] MMIO warmup done\n");
+    printf("[ARTIVM] MMIO warmup done\n");
 
     // Initialize Metadata
     // FIX: Do NOT memset here! FreeRTOS initializes this on boot.
     // If we clear it, we lose all stats for 'logc'.
-    // memset(g_meta, 0, sizeof(ArtismMeta));
+    // memset(g_meta, 0, sizeof(ArtivmMeta));
     
     // Debug: Print structure layout info
-    printf("[ARTISM] g_meta=%p, sizeof(ArtismMeta)=%lu\n", (void*)g_meta, sizeof(ArtismMeta));
-    printf("[ARTISM] Queue 0: &head=%p, &tail=%p, offset=%ld\n", 
+    printf("[ARTIVM] g_meta=%p, sizeof(ArtivmMeta)=%lu\n", (void*)g_meta, sizeof(ArtivmMeta));
+    printf("[ARTIVM] Queue 0: &head=%p, &tail=%p, offset=%ld\n",
            (void*)&g_meta->queues[0].info.head,
            (void*)&g_meta->queues[0].info.tail,
            (long)((char*)&g_meta->queues[0].info.tail - (char*)&g_meta->queues[0].info.head));
     
-    printf("[ARTISM] Initialized. SHM=0x%lx, MMIO=0x%lx\n", 
-           ARTISM_SHM_BASE_PADDR, (unsigned long)HYPERAMP_CTRL_PA);
+    printf("[ARTIVM] Initialized. SHM=0x%lx, MMIO=0x%lx\n",
+           ARTIVM_SHM_BASE_PADDR, (unsigned long)ARTIVM_CTRL_PA);
     return 0;
 }
 
@@ -178,26 +169,26 @@ int artism_init(void) {
 //   HT: Static Pool first → Borrow from Dynamic Pool → Drop if both full
 //   BE: Static Pool first → Borrow from Dynamic Pool → Drop if both full
 // ----------------------------------------------------------------------------
-int artism_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger_irq) {
-    if (prio >= ARTISM_NUM_QUEUES) return -1;
-    if (len > ARTISM_BLOCK_SIZE) {
-        printf("[ARTISM] Error: Data too large for block (%d > %d)\n", len, ARTISM_BLOCK_SIZE);
+int artivm_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger_irq) {
+    if (prio >= ARTIVM_NUM_QUEUES) return -1;
+    if (len > ARTIVM_BLOCK_SIZE) {
+        printf("[ARTIVM] Error: Data too large for block (%d > %d)\n", len, ARTIVM_BLOCK_SIZE);
         return -1;
     }
 
-    volatile ArtismQueue *q = &g_meta->queues[prio];
-    uint16_t next_head = (q->info.head + 1) % ARTISM_DESC_PER_Q;
+    volatile ArtivmQueue *q = &g_meta->queues[prio];
+    uint16_t next_head = (q->info.head + 1) % ARTIVM_DESC_PER_Q;
 
     // Check Static Reserve (Ring Buffer Full?)
     int is_full = (next_head == q->info.tail);
     uint16_t block_id = 0xFFFF;
     
     // Calculate current static pool usage for this queue
-    int used = (q->info.head - q->info.tail + ARTISM_DESC_PER_Q) % ARTISM_DESC_PER_Q;
+    int used = (q->info.head - q->info.tail + ARTIVM_DESC_PER_Q) % ARTIVM_DESC_PER_Q;
 
     // --- Try Static Pool First (All traffic types) ---
-    if (!is_full && used < ARTISM_BLOCKS_PER_Q) {
-        int static_idx = (prio * ARTISM_BLOCKS_PER_Q) + (q->info.head % ARTISM_BLOCKS_PER_Q);
+    if (!is_full && used < ARTIVM_BLOCKS_PER_Q) {
+        int static_idx = (prio * ARTIVM_BLOCKS_PER_Q) + (q->info.head % ARTIVM_BLOCKS_PER_Q);
         block_id = static_idx;
     } else {
         is_full = 1;  // Static pool exhausted
@@ -209,24 +200,24 @@ int artism_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
         // RT (Real-Time): Overwrite oldest - STATIC POOL ONLY
         // Guarantees: Fresh data always available, no lock contention
         // ============================================================
-        if (type == ARTISM_TRAFFIC_RT) {
+        if (type == ARTIVM_TRAFFIC_RT) {
             // Discard oldest entry
             uint16_t old_block = q->descs[q->info.tail].block_id;
-            if (old_block >= ARTISM_DYNAMIC_START_ID) {
-                artism_free_dynamic(old_block);  // Shouldn't happen for RT
+            if (old_block >= ARTIVM_DYNAMIC_START_ID) {
+                artivm_free_dynamic(old_block);  // Shouldn't happen for RT
             }
-            q->info.tail = (q->info.tail + 1) % ARTISM_DESC_PER_Q;
+            q->info.tail = (q->info.tail + 1) % ARTIVM_DESC_PER_Q;
             
             // Recalculate and use static block
-            used = (q->info.head - q->info.tail + ARTISM_DESC_PER_Q) % ARTISM_DESC_PER_Q;
-            block_id = (prio * ARTISM_BLOCKS_PER_Q) + (q->info.head % ARTISM_BLOCKS_PER_Q);
+            used = (q->info.head - q->info.tail + ARTIVM_DESC_PER_Q) % ARTIVM_DESC_PER_Q;
+            block_id = (prio * ARTIVM_BLOCKS_PER_Q) + (q->info.head % ARTIVM_BLOCKS_PER_Q);
             // NOTE: RT NEVER uses dynamic pool - this is critical for WCRT guarantee
         }
         // ============================================================
         // HR (High-Reliability): Block waiting - STATIC POOL ONLY
         // Guarantees: Zero packet loss, predictable resource access
         // ============================================================
-        else if (type == ARTISM_TRAFFIC_HR) {
+        else if (type == ARTIVM_TRAFFIC_HR) {
             // Wait for static pool to have space (FreeRTOS consumes)
             int retries = 0;
             while (is_full) {
@@ -247,22 +238,22 @@ int artism_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
                 __asm__ volatile("dc civac, %0" :: "r" (&q->info) : "memory");
                 __asm__ volatile("dsb sy" ::: "memory");
                 
-                used = (q->info.head - q->info.tail + ARTISM_DESC_PER_Q) % ARTISM_DESC_PER_Q;
-                next_head = (q->info.head + 1) % ARTISM_DESC_PER_Q;
-                is_full = (next_head == q->info.tail) || (used >= ARTISM_BLOCKS_PER_Q);
+                used = (q->info.head - q->info.tail + ARTIVM_DESC_PER_Q) % ARTIVM_DESC_PER_Q;
+                next_head = (q->info.head + 1) % ARTIVM_DESC_PER_Q;
+                is_full = (next_head == q->info.tail) || (used >= ARTIVM_BLOCKS_PER_Q);
                 
                 retries++;
                 if (retries > 500000) return -2;  // Timeout (~50ms real time)
             }
-            block_id = (prio * ARTISM_BLOCKS_PER_Q) + (q->info.head % ARTISM_BLOCKS_PER_Q);
+            block_id = (prio * ARTIVM_BLOCKS_PER_Q) + (q->info.head % ARTIVM_BLOCKS_PER_Q);
             // NOTE: HR NEVER uses dynamic pool - this is critical for blocking guarantee
         }
         // ============================================================
         // HT (High-Throughput): Borrow from dynamic pool
         // Guarantees: Maximize throughput via resource sharing
         // ============================================================
-        else if (type == ARTISM_TRAFFIC_HT) {
-            block_id = artism_alloc_dynamic();
+        else if (type == ARTIVM_TRAFFIC_HT) {
+            block_id = artivm_alloc_dynamic();
             if (block_id == 0xFFFF) {
                 return -1;  // Dynamic pool also full, drop
             }
@@ -271,8 +262,8 @@ int artism_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
         // BE (Best-Effort): Borrow from dynamic pool, drop if full
         // Guarantees: None (best effort)
         // ============================================================
-        else {  // ARTISM_TRAFFIC_BE
-            block_id = artism_alloc_dynamic();
+        else {  // ARTIVM_TRAFFIC_BE
+            block_id = artivm_alloc_dynamic();
             if (block_id == 0xFFFF) {
                 return -1;  // Dynamic pool also full, drop
             }
@@ -282,7 +273,7 @@ int artism_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
     if (block_id == 0xFFFF) return -3;
 
     // --- Commit Data ---
-    void *dest = g_data_region + (block_id * ARTISM_BLOCK_SIZE);
+    void *dest = g_data_region + (block_id * ARTIVM_BLOCK_SIZE);
     memcpy(dest, data, len);
     
     // [CACHE FIX] Clean data block to ensure FreeRTOS sees it
@@ -296,7 +287,7 @@ int artism_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
     q->descs[q->info.head].block_id = block_id;
     q->descs[q->info.head].len = len;
     q->descs[q->info.head].type = type;
-    q->descs[q->info.head].flags = (block_id >= ARTISM_DYNAMIC_START_ID) ? 1 : 0; // IsDynamic
+    q->descs[q->info.head].flags = (block_id >= ARTIVM_DYNAMIC_START_ID) ? 1 : 0; // IsDynamic
     
     // [CACHE FIX] Clean descriptor to ensure FreeRTOS sees it
     __asm__ volatile("dsb sy" ::: "memory");
@@ -327,8 +318,8 @@ int artism_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
 }
 
 // Wrapper for backward compatibility
-int artism_enqueue_smart(int prio, void *data, int len, int type) {
-    return artism_enqueue_smart_ex(prio, data, len, type, 1);
+int artivm_enqueue_smart(int prio, void *data, int len, int type) {
+    return artivm_enqueue_smart_ex(prio, data, len, type, 1);
 }
 
 // ============================================================================
@@ -338,7 +329,7 @@ int artism_enqueue_smart(int prio, void *data, int len, int type) {
 //   -2: HR blocking timeout
 //   -3: Invalid block_id
 // ============================================================================
-static inline void artism_check_enqueue_result(int ret, int prio, const char *caller) {
+static inline void artivm_check_enqueue_result(int ret, int prio, const char *caller) {
     if (ret == -2) {
         // HR blocking timeout - log but don't abort (caller decides policy)
         printf("[WARN] %s: HR(Q%d) blocking timeout after 100ms\n", caller, prio);
@@ -347,7 +338,7 @@ static inline void artism_check_enqueue_result(int ret, int prio, const char *ca
 }
 
 int main(int argc, char *argv[]) {
-    if (artism_init() != 0) return -1;
+    if (artivm_init() != 0) return -1;
     
     if (argc > 1 && strcmp(argv[1], "test") == 0) {
         // ... (existing test logic omitted for brevity, user has it) ...
@@ -362,7 +353,7 @@ int main(int argc, char *argv[]) {
         printf("=== Testing Static Fill (16 blocks) ===\n");
         for (int i=0; i<16; i++) {
             snprintf(msg, sizeof(msg), "StaticMsg_%d", i);
-            artism_enqueue_smart(0, msg, strlen(msg), ARTISM_TRAFFIC_BE);
+            artivm_enqueue_smart(0, msg, strlen(msg), ARTIVM_TRAFFIC_BE);
         }
         // ... (rest of test logic) ...
         // To be safe and concise, I will focus on adding the NEW command.
@@ -378,14 +369,14 @@ int main(int argc, char *argv[]) {
         
         // 0. Reset queue states and dynamic pool
         printf("[Linux] Resetting queues and dynamic pool...\n");
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             g_meta->queues[i].info.head = 0;
             g_meta->queues[i].info.tail = 0;
             g_meta->stats.rx_count[i] = 0;
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
         }
-        for (int w = 0; w < ARTISM_BITMAP_WORDS; w++) {
+        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
             g_meta->dynamic_bitmap[w] = 0;
         }
         __asm__ volatile("dsb sy" ::: "memory");
@@ -403,18 +394,18 @@ int main(int argc, char *argv[]) {
         usleep(100000);  // Wait 100ms for reset
         
         // Verify reset - use HT (Q2) and BE (Q3) for Layer 2 WRR test
-        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.curr_weight[ARTISM_Q_HT]) : "memory");
-        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.curr_weight[ARTISM_Q_BE]) : "memory");
+        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.curr_weight[ARTIVM_Q_HT]) : "memory");
+        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.curr_weight[ARTIVM_Q_BE]) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
         printf("[Linux] HT(Q2) weight: %u (expected 200), BE(Q3) weight: %u (expected 100)\n", 
-               g_meta->stats.curr_weight[ARTISM_Q_HT], g_meta->stats.curr_weight[ARTISM_Q_BE]);
+               g_meta->stats.curr_weight[ARTIVM_Q_HT], g_meta->stats.curr_weight[ARTIVM_Q_BE]);
         
         // Read initial rx_count (should be 0 after reset)
-        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[ARTISM_Q_HT]) : "memory");
-        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[ARTISM_Q_BE]) : "memory");
+        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[ARTIVM_Q_HT]) : "memory");
+        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[ARTIVM_Q_BE]) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
-        uint32_t start_rx_ht = g_meta->stats.rx_count[ARTISM_Q_HT];
-        uint32_t start_rx_be = g_meta->stats.rx_count[ARTISM_Q_BE];
+        uint32_t start_rx_ht = g_meta->stats.rx_count[ARTIVM_Q_HT];
+        uint32_t start_rx_be = g_meta->stats.rx_count[ARTIVM_Q_BE];
         printf("[Linux] Initial rx_count: HT=%u, BE=%u (should be 0 after reset)\n",
                start_rx_ht, start_rx_be);
         
@@ -434,15 +425,15 @@ int main(int argc, char *argv[]) {
         
         // Pre-fill both queues to capacity
         printf("[Linux] Pre-filling queues...\n");
-        for (int i = 0; i < ARTISM_DESC_PER_Q - 1; i++) {  // Leave 1 slot margin
+        for (int i = 0; i < ARTIVM_DESC_PER_Q - 1; i++) {  // Leave 1 slot margin
             snprintf(msg, sizeof(msg), "HT_INIT_%02d", i);
-            if (artism_enqueue_smart_ex(ARTISM_Q_HT, msg, 64, ARTISM_TRAFFIC_HT, 0) >= 0) sent_ht++;
+            if (artivm_enqueue_smart_ex(ARTIVM_Q_HT, msg, 64, ARTIVM_TRAFFIC_HT, 0) >= 0) sent_ht++;
             
             snprintf(msg, sizeof(msg), "BE_INIT_%02d", i);
-            if (artism_enqueue_smart_ex(ARTISM_Q_BE, msg, 64, ARTISM_TRAFFIC_BE, 0) >= 0) sent_be++;
+            if (artivm_enqueue_smart_ex(ARTIVM_Q_BE, msg, 64, ARTIVM_TRAFFIC_BE, 0) >= 0) sent_be++;
         }
-        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[ARTISM_Q_HT].info) : "memory");
-        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[ARTISM_Q_BE].info) : "memory");
+        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[ARTIVM_Q_HT].info) : "memory");
+        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[ARTIVM_Q_BE].info) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
         
         // Trigger first IRQ to start processing
@@ -471,7 +462,7 @@ int main(int argc, char *argv[]) {
             // Send HT packets (2 per cycle)
             for (int i = 0; i < HT_SEND_RATIO; i++) {
                 snprintf(msg, sizeof(msg), "HT_%d", send_counter);
-                int ret = artism_enqueue_smart_ex(ARTISM_Q_HT, msg, 64, ARTISM_TRAFFIC_HT, 0);
+                int ret = artivm_enqueue_smart_ex(ARTIVM_Q_HT, msg, 64, ARTIVM_TRAFFIC_HT, 0);
                 if (ret >= 0) sent_ht++;
                 else dropped_ht++;
             }
@@ -479,7 +470,7 @@ int main(int argc, char *argv[]) {
             // Send BE packets (1 per cycle)
             for (int i = 0; i < BE_SEND_RATIO; i++) {
                 snprintf(msg, sizeof(msg), "BE_%d", send_counter);
-                int ret = artism_enqueue_smart_ex(ARTISM_Q_BE, msg, 64, ARTISM_TRAFFIC_BE, 0);
+                int ret = artivm_enqueue_smart_ex(ARTIVM_Q_BE, msg, 64, ARTIVM_TRAFFIC_BE, 0);
                 if (ret >= 0) sent_be++;
                 else dropped_be++;
             }
@@ -499,12 +490,12 @@ int main(int argc, char *argv[]) {
         usleep(100000);  // 100ms final drain
         
         // 3. Read final stats
-        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[ARTISM_Q_HT]) : "memory");
-        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[ARTISM_Q_BE]) : "memory");
+        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[ARTIVM_Q_HT]) : "memory");
+        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[ARTIVM_Q_BE]) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
         
-        uint32_t rx_ht = g_meta->stats.rx_count[ARTISM_Q_HT] - start_rx_ht;
-        uint32_t rx_be = g_meta->stats.rx_count[ARTISM_Q_BE] - start_rx_be;
+        uint32_t rx_ht = g_meta->stats.rx_count[ARTIVM_Q_HT] - start_rx_ht;
+        uint32_t rx_be = g_meta->stats.rx_count[ARTIVM_Q_BE] - start_rx_be;
         
         printf("\n=== Linux Side Stats ===\n");
         printf("Loop count: %d\n", loop_count);
@@ -544,7 +535,7 @@ int main(int argc, char *argv[]) {
         
         printf("Q# | RX Count | Drop Count | Block Count | Weight | Max Weight\n");
         printf("---+----------+------------+-------------+--------+-----------\n");
-        for (int i=0; i<ARTISM_NUM_QUEUES; i++) {
+        for (int i=0; i<ARTIVM_NUM_QUEUES; i++) {
             printf("Q%d | %8u | %10u | %11u | %6u | %10u\n",
                    i, 
                    g_meta->stats.rx_count[i],
@@ -559,7 +550,7 @@ int main(int argc, char *argv[]) {
     if (argc > 1 && strcmp(argv[1], "adaptive") == 0) {
         int q_idx = 0;
         if (argc > 2) q_idx = atoi(argv[2]);
-        if (q_idx < 0 || q_idx >= ARTISM_NUM_QUEUES) q_idx = 0;
+        if (q_idx < 0 || q_idx >= ARTIVM_NUM_QUEUES) q_idx = 0;
         
         printf("=== FG-WRR Adaptive QoS Test (Automated) ===\n");
         printf("Goal: Verify weight boosting under burst load for Q%d.\n", q_idx);
@@ -591,10 +582,10 @@ int main(int argc, char *argv[]) {
                q_idx, start_weight, start_max, start_miss);
         
         // 2. Determine traffic type for target queue
-        int traffic_type = ARTISM_TRAFFIC_RT;
-        if (q_idx == 1) traffic_type = ARTISM_TRAFFIC_HR;
-        else if (q_idx == 2) traffic_type = ARTISM_TRAFFIC_HT;
-        else if (q_idx == 3) traffic_type = ARTISM_TRAFFIC_BE;
+        int traffic_type = ARTIVM_TRAFFIC_RT;
+        if (q_idx == 1) traffic_type = ARTIVM_TRAFFIC_HR;
+        else if (q_idx == 2) traffic_type = ARTIVM_TRAFFIC_HT;
+        else if (q_idx == 3) traffic_type = ARTIVM_TRAFFIC_BE;
         
         // 3. Inject CONTENTION traffic: flood RT (Q0) + target queue simultaneously
         //    Since RT has Layer-1 absolute priority, the target queue's packets
@@ -619,13 +610,13 @@ int main(int argc, char *argv[]) {
             // Send 3 RT packets per cycle (to keep Q0 busy, preempting target)
             for (int r = 0; r < 3; r++) {
                 snprintf(msg, sizeof(msg), "RT_FLOOD_%d", cycle);
-                int ret = artism_enqueue_smart_ex(ARTISM_Q_RT, msg, 64, ARTISM_TRAFFIC_RT, 0);
+                int ret = artivm_enqueue_smart_ex(ARTIVM_Q_RT, msg, 64, ARTIVM_TRAFFIC_RT, 0);
                 if (ret >= 0) sent_rt++;
             }
             
             // Send 1 target queue packet per cycle
             snprintf(msg, sizeof(msg), "TARGET_%d", cycle);
-            int ret = artism_enqueue_smart_ex(q_idx, msg, 64, traffic_type, 0);
+            int ret = artivm_enqueue_smart_ex(q_idx, msg, 64, traffic_type, 0);
             if (ret >= 0) sent_target++;
             else skipped++;
             
@@ -687,7 +678,7 @@ int main(int argc, char *argv[]) {
         } else {
             printf("\nVERDICT: FAIL (No boost or violations detected)\n");
             printf("  [DEBUG] Check FreeRTOS logs for scheduler activity.\n");
-            printf("  [HINT] Ensure Q%d deadline in artism_server.c is tight enough.\n", q_idx);
+            printf("  [HINT] Ensure Q%d deadline in artivm_server.c is tight enough.\n", q_idx);
         }
     }  if (argc > 1 && strcmp(argv[1], "rtt") == 0) {
         printf("=== RTT Latency Measurement Test ===\n");
@@ -701,7 +692,7 @@ int main(int argc, char *argv[]) {
         int num_probes = 20;  // Number of RTT probes
         int queue_idx = 0;    // Default Q0, can be changed with arg
         if (argc > 2) queue_idx = atoi(argv[2]);
-        if (queue_idx < 0 || queue_idx >= ARTISM_NUM_QUEUES) queue_idx = 0;
+        if (queue_idx < 0 || queue_idx >= ARTIVM_NUM_QUEUES) queue_idx = 0;
         
         printf("[Linux] Sending %d RTT probes to Q%d...\n", num_probes, queue_idx);
         
@@ -733,7 +724,7 @@ int main(int argc, char *argv[]) {
             uint64_t t1 = get_cntpct();
             
             // Send probe (SHM write) - 64 bytes total
-            artism_enqueue_smart_ex(queue_idx, msg, 64, ARTISM_TRAFFIC_RT, 0);
+            artivm_enqueue_smart_ex(queue_idx, msg, 64, ARTIVM_TRAFFIC_RT, 0);
             
             // [PROFILE] Time after SHM write
             uint64_t t_after_shm = get_cntpct();
@@ -756,7 +747,7 @@ int main(int argc, char *argv[]) {
                 uint32_t head = g_meta->ack_head;
                 
                 while (tail != head) {
-                    uint32_t idx = tail % ARTISM_ACK_RING_SIZE;
+                    uint32_t idx = tail % ARTIVM_ACK_RING_SIZE;
                     if (g_meta->ack_ring[idx].status == 1 && 
                         g_meta->ack_ring[idx].seq_id == seq_id) {
                         // Found ACK! Record t2
@@ -878,7 +869,7 @@ int main(int argc, char *argv[]) {
     // ========================================================================
     // EXPERIMENT: Large-Sample RTT Benchmark (rtt_bench)
     // Purpose: Paper data collection - 1000+ probes per queue, CSV output
-    // Usage: ./artism_test rtt_bench [num_probes] [queue]
+    // Usage: ./artivm_test rtt_bench [num_probes] [queue]
     // ========================================================================
     if (argc > 1 && strcmp(argv[1], "rtt_bench") == 0) {
         int num_probes = 1000;
@@ -890,8 +881,8 @@ int main(int argc, char *argv[]) {
         
         uint64_t timer_freq = get_cntfrq();
         
-        int q_start = 0, q_end = ARTISM_NUM_QUEUES;
-        if (queue_idx >= 0 && queue_idx < ARTISM_NUM_QUEUES) {
+        int q_start = 0, q_end = ARTIVM_NUM_QUEUES;
+        if (queue_idx >= 0 && queue_idx < ARTIVM_NUM_QUEUES) {
             q_start = queue_idx;
             q_end = queue_idx + 1;
         }
@@ -909,7 +900,7 @@ int main(int argc, char *argv[]) {
                 uint8_t wm[64];
                 memset(wm, 'W', sizeof(wm));
                 *(uint32_t*)wm = 0xFFFF;
-                artism_enqueue_smart_ex(q, wm, 64, ARTISM_TRAFFIC_RT, 1);
+                artivm_enqueue_smart_ex(q, wm, 64, ARTIVM_TRAFFIC_RT, 1);
                 for (int r = 0; r < 100000; r++) {
                     __asm__ volatile("dmb sy" ::: "memory");
                     if (g_meta->ack_tail != g_meta->ack_head) {
@@ -929,7 +920,7 @@ int main(int argc, char *argv[]) {
                 *(uint32_t*)msg = seq_id;
                 
                 uint64_t t1 = get_cntpct();
-                artism_enqueue_smart_ex(q, msg, 64, ARTISM_TRAFFIC_RT, 0);
+                artivm_enqueue_smart_ex(q, msg, 64, ARTIVM_TRAFFIC_RT, 0);
                 
                 uint32_t packed = (1 << 16) | 1;
                 __asm__ volatile("dmb sy" ::: "memory");
@@ -941,7 +932,7 @@ int main(int argc, char *argv[]) {
                     uint32_t tail = g_meta->ack_tail;
                     uint32_t head = g_meta->ack_head;
                     while (tail != head) {
-                        uint32_t idx = tail % ARTISM_ACK_RING_SIZE;
+                        uint32_t idx = tail % ARTIVM_ACK_RING_SIZE;
                         if (g_meta->ack_ring[idx].status == 1 &&
                             g_meta->ack_ring[idx].seq_id == seq_id) {
                             uint64_t t2 = get_cntpct();
@@ -966,7 +957,7 @@ int main(int argc, char *argv[]) {
     // ========================================================================
     // EXPERIMENT: Message Size Sensitivity (rtt_size)
     // Purpose: RTT vs payload size (64B, 256B, 512B, 1KB, 4KB) on Q0 (RT)
-    // Usage: ./artism_test rtt_size [num_probes]
+    // Usage: ./artivm_test rtt_size [num_probes]
     // Output: CSV with size, seq, rtt_ns
     // ========================================================================
     if (argc > 1 && strcmp(argv[1], "rtt_size") == 0) {
@@ -994,7 +985,7 @@ int main(int argc, char *argv[]) {
             for (int w = 0; w < 5; w++) {
                 memset(msg, 'W', sz);
                 *(uint32_t*)msg = 0xFFFF;
-                artism_enqueue_smart_ex(ARTISM_Q_RT, msg, sz, ARTISM_TRAFFIC_RT, 1);
+                artivm_enqueue_smart_ex(ARTIVM_Q_RT, msg, sz, ARTIVM_TRAFFIC_RT, 1);
                 for (int r = 0; r < 100000; r++) {
                     __asm__ volatile("dmb sy" ::: "memory");
                     if (g_meta->ack_tail != g_meta->ack_head) {
@@ -1014,7 +1005,7 @@ int main(int argc, char *argv[]) {
                 *(uint32_t*)msg = seq_id;
                 
                 uint64_t t1 = get_cntpct();
-                artism_enqueue_smart_ex(ARTISM_Q_RT, msg, sz, ARTISM_TRAFFIC_RT, 0);
+                artivm_enqueue_smart_ex(ARTIVM_Q_RT, msg, sz, ARTIVM_TRAFFIC_RT, 0);
                 
                 uint32_t packed = (1 << 16) | 1;
                 __asm__ volatile("dmb sy" ::: "memory");
@@ -1026,7 +1017,7 @@ int main(int argc, char *argv[]) {
                     uint32_t tail = g_meta->ack_tail;
                     uint32_t head = g_meta->ack_head;
                     while (tail != head) {
-                        uint32_t idx = tail % ARTISM_ACK_RING_SIZE;
+                        uint32_t idx = tail % ARTIVM_ACK_RING_SIZE;
                         if (g_meta->ack_ring[idx].status == 1 &&
                             g_meta->ack_ring[idx].seq_id == seq_id) {
                             uint64_t t2 = get_cntpct();
@@ -1052,7 +1043,7 @@ int main(int argc, char *argv[]) {
     // ========================================================================
     // EXPERIMENT: Adaptive Weight Timeline (adaptive_timeline)
     // Purpose: Capture weight time-series for paper figure
-    // Usage: ./artism_test adaptive_timeline [duration_sec]
+    // Usage: ./artivm_test adaptive_timeline [duration_sec]
     // Output: CSV with timestamp_ms, w0, w1, w2, w3, miss0, miss1, miss2, miss3
     // ========================================================================
     if (argc > 1 && strcmp(argv[1], "adaptive_timeline") == 0) {
@@ -1072,7 +1063,7 @@ int main(int argc, char *argv[]) {
         usleep(200000);  // 200ms for reset
         
         // Reset deadline miss counters
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             g_meta->stats.deadline_miss[i] = 0;
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.deadline_miss[i]) : "memory");
         }
@@ -1098,7 +1089,7 @@ int main(int argc, char *argv[]) {
             
             // Sample weights at regular intervals
             if (elapsed_ms >= next_sample_ms) {
-                for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+                for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
                     __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.curr_weight[i]) : "memory");
                     __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.deadline_miss[i]) : "memory");
                 }
@@ -1119,10 +1110,10 @@ int main(int argc, char *argv[]) {
                 // Send 3 RT + 1 HT per cycle (create Layer-1 preemption contention)
                 for (int r = 0; r < 3; r++) {
                     snprintf(msg, sizeof(msg), "TL_RT_%d", elapsed_ms);
-                    artism_enqueue_smart_ex(ARTISM_Q_RT, msg, 64, ARTISM_TRAFFIC_RT, 0);
+                    artivm_enqueue_smart_ex(ARTIVM_Q_RT, msg, 64, ARTIVM_TRAFFIC_RT, 0);
                 }
                 snprintf(msg, sizeof(msg), "TL_HT_%d", elapsed_ms);
-                artism_enqueue_smart_ex(ARTISM_Q_HT, msg, 64, ARTISM_TRAFFIC_HT, 0);
+                artivm_enqueue_smart_ex(ARTIVM_Q_HT, msg, 64, ARTIVM_TRAFFIC_HT, 0);
                 
                 // Trigger IRQ periodically
                 if (elapsed_ms % 10 < 2) {
@@ -1138,7 +1129,7 @@ int main(int argc, char *argv[]) {
         }
         
         // Final sample
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.curr_weight[i]) : "memory");
             __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.deadline_miss[i]) : "memory");
         }
@@ -1156,7 +1147,7 @@ int main(int argc, char *argv[]) {
     // ========================================================================
     // EXPERIMENT: RT Jitter Isolation Test (jitter)
     // Purpose: Prove Layer-1 protects RT even under HT/BE flood
-    // Usage: ./artism_test jitter [num_probes]
+    // Usage: ./artivm_test jitter [num_probes]
     // Output: CSV with condition, seq, rtt_ns
     // ========================================================================
     if (argc > 1 && strcmp(argv[1], "jitter") == 0) {
@@ -1173,7 +1164,7 @@ int main(int argc, char *argv[]) {
         
         for (int cond = 0; cond < 3; cond++) {
             // Reset queues
-            for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+            for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
                 g_meta->queues[i].info.head = 0;
                 g_meta->queues[i].info.tail = 0;
                 __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
@@ -1192,7 +1183,7 @@ int main(int argc, char *argv[]) {
                     char bg[64];
                     for (int b = 0; b < 20; b++) {
                         snprintf(bg, sizeof(bg), "BG_HT_%d", i * 20 + b);
-                        artism_enqueue_smart_ex(ARTISM_Q_HT, bg, 64, ARTISM_TRAFFIC_HT, 0);
+                        artivm_enqueue_smart_ex(ARTIVM_Q_HT, bg, 64, ARTIVM_TRAFFIC_HT, 0);
                     }
                     if (i % 5 == 0) {
                         uint32_t t = (1 << 16) | 1;
@@ -1204,7 +1195,7 @@ int main(int argc, char *argv[]) {
                     char bg[64];
                     for (int b = 0; b < 20; b++) {
                         snprintf(bg, sizeof(bg), "BG_BE_%d", i * 20 + b);
-                        artism_enqueue_smart_ex(ARTISM_Q_BE, bg, 64, ARTISM_TRAFFIC_BE, 0);
+                        artivm_enqueue_smart_ex(ARTIVM_Q_BE, bg, 64, ARTIVM_TRAFFIC_BE, 0);
                     }
                 }
                 
@@ -1215,7 +1206,7 @@ int main(int argc, char *argv[]) {
                 *(uint32_t*)msg = seq_id;
                 
                 uint64_t t1 = get_cntpct();
-                artism_enqueue_smart_ex(ARTISM_Q_RT, msg, 64, ARTISM_TRAFFIC_RT, 0);
+                artivm_enqueue_smart_ex(ARTIVM_Q_RT, msg, 64, ARTIVM_TRAFFIC_RT, 0);
                 uint32_t packed = (1 << 16) | 1;
                 __asm__ volatile("dmb sy" ::: "memory");
                 g_mmio_ctrl->ipi_trigger = packed;
@@ -1226,7 +1217,7 @@ int main(int argc, char *argv[]) {
                     uint32_t tail = g_meta->ack_tail;
                     uint32_t head = g_meta->ack_head;
                     while (tail != head) {
-                        uint32_t idx = tail % ARTISM_ACK_RING_SIZE;
+                        uint32_t idx = tail % ARTIVM_ACK_RING_SIZE;
                         if (g_meta->ack_ring[idx].status == 1 &&
                             g_meta->ack_ring[idx].seq_id == seq_id) {
                             uint64_t t2 = get_cntpct();
@@ -1273,7 +1264,7 @@ int main(int argc, char *argv[]) {
             uint64_t t_start = get_cntpct();
             
             // NOTE: trigger_irq = 0 here to intentionally fill the queue
-            int ret = artism_enqueue_smart_ex(queue_idx, msg, 64, ARTISM_TRAFFIC_HR, 0);
+            int ret = artivm_enqueue_smart_ex(queue_idx, msg, 64, ARTIVM_TRAFFIC_HR, 0);
             
             uint64_t t_end = get_cntpct();
             uint64_t elapsed_us = ticks_to_us(t_start, t_end, hr_timer_freq);
@@ -1335,8 +1326,8 @@ int main(int argc, char *argv[]) {
         for (int i=0; i<400; i++) {
             snprintf(msg, sizeof(msg), "BE_MSG_%d", i);
             
-            // ARTISM_TRAFFIC_BE type => Should drop if no resource
-            int ret = artism_enqueue_smart_ex(queue_idx, msg, 64, ARTISM_TRAFFIC_BE, 0);
+            // ARTIVM_TRAFFIC_BE type => Should drop if no resource
+            int ret = artivm_enqueue_smart_ex(queue_idx, msg, 64, ARTIVM_TRAFFIC_BE, 0);
             
             if (ret < 0) {
                 dropped++;
@@ -1371,7 +1362,7 @@ int main(int argc, char *argv[]) {
     // ========================================================================
     if (argc > 1 && strcmp(argv[1], "latency") == 0) {
         printf("╔═══════════════════════════════════════════════════════════════╗\n");
-        printf("║          ARTISM 单向时延测量 (True One-Way Latency)          ║\n");
+        printf("║          ARTIVM 单向时延测量 (True One-Way Latency)          ║\n");
         printf("╠═══════════════════════════════════════════════════════════════╣\n");
         printf("║  原理: hvisor 设置 CNTVOFF_EL2 = 0，两个 VM 时钟已同步        ║\n");
         printf("║  直接计算 latency = t2_freertos - t1_linux                   ║\n");
@@ -1386,7 +1377,7 @@ int main(int argc, char *argv[]) {
         if (argc > 2) num_probes = atoi(argv[2]);
         if (argc > 3) queue_idx = atoi(argv[3]);
         if (num_probes < 1) num_probes = 20;
-        if (queue_idx < 0 || queue_idx >= ARTISM_NUM_QUEUES) queue_idx = 0;
+        if (queue_idx < 0 || queue_idx >= ARTIVM_NUM_QUEUES) queue_idx = 0;
         
         printf("[Linux] 发送 %d 个时延探测包到 Q%d...\n\n", num_probes, queue_idx);
         
@@ -1416,7 +1407,7 @@ int main(int argc, char *argv[]) {
             *(uint64_t*)(msg + 4) = t1;
             
             // 数据复制: 写入 SHM
-            artism_enqueue_smart_ex(queue_idx, msg, 64, ARTISM_TRAFFIC_RT, 0);
+            artivm_enqueue_smart_ex(queue_idx, msg, 64, ARTIVM_TRAFFIC_RT, 0);
             uint64_t t_after_copy = get_cntpct();
             
             // IPI 注入: MMIO trap 触发中断
@@ -1900,13 +1891,13 @@ int main(int argc, char *argv[]) {
         printf("Verifying: RT never uses dynamic pool, overwrites oldest on full.\n\n");
         
         // Reset queue and stats completely
-        g_meta->queues[ARTISM_Q_RT].info.head = 0;
-        g_meta->queues[ARTISM_Q_RT].info.tail = 0;
-        g_meta->stats.rx_count[ARTISM_Q_RT] = 0;
-        g_meta->stats.drop_count[ARTISM_Q_RT] = 0;
-        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[ARTISM_Q_RT].info) : "memory");
-        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[ARTISM_Q_RT]) : "memory");
-        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.drop_count[ARTISM_Q_RT]) : "memory");
+        g_meta->queues[ARTIVM_Q_RT].info.head = 0;
+        g_meta->queues[ARTIVM_Q_RT].info.tail = 0;
+        g_meta->stats.rx_count[ARTIVM_Q_RT] = 0;
+        g_meta->stats.drop_count[ARTIVM_Q_RT] = 0;
+        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[ARTIVM_Q_RT].info) : "memory");
+        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[ARTIVM_Q_RT]) : "memory");
+        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.drop_count[ARTIVM_Q_RT]) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
         usleep(10000);  // Let cache flush
         
@@ -1927,10 +1918,10 @@ int main(int argc, char *argv[]) {
             char msg[64];
             snprintf(msg, sizeof(msg), "RT_PKT_%03d_SEQ", i);
             
-            int ret = artism_enqueue_smart_ex(ARTISM_Q_RT, msg, strlen(msg)+1, 
-                                              ARTISM_TRAFFIC_RT, 0);  // No IRQ
+            int ret = artivm_enqueue_smart_ex(ARTIVM_Q_RT, msg, strlen(msg)+1,
+                                              ARTIVM_TRAFFIC_RT, 0);  // No IRQ
             
-            if (ret >= ARTISM_DYNAMIC_START_ID) {
+            if (ret >= ARTIVM_DYNAMIC_START_ID) {
                 printf("  ❌ VIOLATION at pkt %d: used dynamic block %d!\n", i, ret);
                 dynamic_used++;
                 pass = 0;
@@ -1962,12 +1953,12 @@ int main(int argc, char *argv[]) {
         printf("  Expected: Queue contains packets 16-79 (oldest 16 overwritten)\n\n");
         
         // Read queue descriptors to verify content
-        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->queues[ARTISM_Q_RT].info) : "memory");
+        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->queues[ARTIVM_Q_RT].info) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
         
-        uint16_t head = g_meta->queues[ARTISM_Q_RT].info.head;
-        uint16_t tail = g_meta->queues[ARTISM_Q_RT].info.tail;
-        int queue_count = (head >= tail) ? (head - tail) : (ARTISM_DESC_PER_Q - tail + head);
+        uint16_t head = g_meta->queues[ARTIVM_Q_RT].info.head;
+        uint16_t tail = g_meta->queues[ARTIVM_Q_RT].info.tail;
+        int queue_count = (head >= tail) ? (head - tail) : (ARTIVM_DESC_PER_Q - tail + head);
         
         printf("  Queue state: head=%u, tail=%u, count=%d (expected: 64)\n", head, tail, queue_count);
         
@@ -1980,14 +1971,14 @@ int main(int argc, char *argv[]) {
         // Read first few descriptors from tail
         int sample_check_pass = 1;
         for (int i = 0; i < 3; i++) {
-            int idx = (tail + i) % ARTISM_DESC_PER_Q;
-            __asm__ volatile("dc civac, %0" :: "r" (&g_meta->queues[ARTISM_Q_RT].descs[idx]) : "memory");
+            int idx = (tail + i) % ARTIVM_DESC_PER_Q;
+            __asm__ volatile("dc civac, %0" :: "r" (&g_meta->queues[ARTIVM_Q_RT].descs[idx]) : "memory");
             __asm__ volatile("dsb sy" ::: "memory");
             
-            uint16_t block_id = g_meta->queues[ARTISM_Q_RT].descs[idx].block_id;
-            if (block_id < ARTISM_DYNAMIC_START_ID && block_id < ARTISM_NUM_QUEUES * 32) {
+            uint16_t block_id = g_meta->queues[ARTIVM_Q_RT].descs[idx].block_id;
+            if (block_id < ARTIVM_DYNAMIC_START_ID && block_id < ARTIVM_NUM_QUEUES * 32) {
                 // Read block content to verify sequence
-                uint8_t *block = g_data_region + block_id * ARTISM_BLOCK_SIZE;
+                uint8_t *block = g_data_region + block_id * ARTIVM_BLOCK_SIZE;
                 __asm__ volatile("dc civac, %0" :: "r" (block) : "memory");
                 __asm__ volatile("dsb sy" ::: "memory");
                 
@@ -2024,9 +2015,9 @@ int main(int argc, char *argv[]) {
         usleep(100000);  // 100ms
         
         // Check rx_count
-        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[ARTISM_Q_RT]) : "memory");
+        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[ARTIVM_Q_RT]) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
-        uint32_t rx = g_meta->stats.rx_count[ARTISM_Q_RT];
+        uint32_t rx = g_meta->stats.rx_count[ARTIVM_Q_RT];
         printf("  FreeRTOS processed: %u packets\n", rx);
         
         // Strict validation: rx should be <= 64 (queue capacity)
@@ -2067,11 +2058,11 @@ int main(int argc, char *argv[]) {
         printf("Verifying: HR never uses dynamic pool, blocks on full queue.\n\n");
         
         // Reset queue state completely
-        g_meta->queues[ARTISM_Q_HR].info.head = 0;
-        g_meta->queues[ARTISM_Q_HR].info.tail = 0;
-        g_meta->stats.rx_count[ARTISM_Q_HR] = 0;
-        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[ARTISM_Q_HR].info) : "memory");
-        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[ARTISM_Q_HR]) : "memory");
+        g_meta->queues[ARTIVM_Q_HR].info.head = 0;
+        g_meta->queues[ARTIVM_Q_HR].info.tail = 0;
+        g_meta->stats.rx_count[ARTIVM_Q_HR] = 0;
+        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[ARTIVM_Q_HR].info) : "memory");
+        __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[ARTIVM_Q_HR]) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
         usleep(10000);
         
@@ -2093,17 +2084,17 @@ int main(int argc, char *argv[]) {
             
             // FIX: Trigger IRQ every 10 packets so FreeRTOS can consume and free
             // static pool slots. Without this, blocking always times out at pkt 32
-            // because ARTISM_BLOCKS_PER_Q=32 and FreeRTOS is never woken up.
+            // because ARTIVM_BLOCKS_PER_Q=32 and FreeRTOS is never woken up.
             if (i > 0 && i % 10 == 0) {
                 uint32_t t = (1 << 16) | 1;
                 g_mmio_ctrl->ipi_trigger = t;
                 usleep(5000); // 5ms for FreeRTOS to consume
             }
             
-            int ret = artism_enqueue_smart_ex(ARTISM_Q_HR, msg, strlen(msg)+1, 
-                                              ARTISM_TRAFFIC_HR, (i % 10 == 0) ? 1 : 0);
+            int ret = artivm_enqueue_smart_ex(ARTIVM_Q_HR, msg, strlen(msg)+1,
+                                              ARTIVM_TRAFFIC_HR, (i % 10 == 0) ? 1 : 0);
             
-            if (ret >= ARTISM_DYNAMIC_START_ID) {
+            if (ret >= ARTIVM_DYNAMIC_START_ID) {
                 printf("  ❌ VIOLATION at pkt %d: used dynamic block %d!\n", i, ret);
                 dynamic_used++;
                 pass = 0;
@@ -2132,25 +2123,25 @@ int main(int argc, char *argv[]) {
         printf("\n[TEST-2] Blocking Semantics: Testing queue-full behavior...\n");
         
         // Read current queue state
-        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->queues[ARTISM_Q_HR].info) : "memory");
+        __asm__ volatile("dc civac, %0" :: "r" (&g_meta->queues[ARTIVM_Q_HR].info) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
-        uint16_t head_before = g_meta->queues[ARTISM_Q_HR].info.head;
-        uint16_t tail_before = g_meta->queues[ARTISM_Q_HR].info.tail;
+        uint16_t head_before = g_meta->queues[ARTIVM_Q_HR].info.head;
+        uint16_t tail_before = g_meta->queues[ARTIVM_Q_HR].info.tail;
         int queue_count = (head_before >= tail_before) ? 
                           (head_before - tail_before) : 
-                          (ARTISM_DESC_PER_Q - tail_before + head_before);
+                          (ARTIVM_DESC_PER_Q - tail_before + head_before);
         printf("  Current queue: head=%u, tail=%u, count=%d\n", head_before, tail_before, queue_count);
         
         // Try to fill to exact capacity (should trigger blocking)
-        int fill_more = (ARTISM_DESC_PER_Q - 1) - queue_count;  // Leave 1 margin
+        int fill_more = (ARTIVM_DESC_PER_Q - 1) - queue_count;  // Leave 1 margin
         printf("  Filling %d more packets to reach capacity...\n", fill_more);
         
         for (int i = 0; i < fill_more && i < 10; i++) {
             char msg[64];
             snprintf(msg, sizeof(msg), "HR_FILL_%03d", i);
-            int ret = artism_enqueue_smart_ex(ARTISM_Q_HR, msg, strlen(msg)+1, 
-                                              ARTISM_TRAFFIC_HR, 0);
-            if (ret >= ARTISM_DYNAMIC_START_ID) {
+            int ret = artivm_enqueue_smart_ex(ARTIVM_Q_HR, msg, strlen(msg)+1,
+                                              ARTIVM_TRAFFIC_HR, 0);
+            if (ret >= ARTIVM_DYNAMIC_START_ID) {
                 dynamic_used++;
                 pass = 0;
                 fail_reason = 1;
@@ -2176,13 +2167,13 @@ int main(int argc, char *argv[]) {
             snprintf(msg, sizeof(msg), "HR_BLOCK_%03d", i);
             
             // This should block waiting for FreeRTOS to free slots
-            int ret = artism_enqueue_smart_ex(ARTISM_Q_HR, msg, strlen(msg)+1, 
-                                              ARTISM_TRAFFIC_HR, 1);  // With IRQ
+            int ret = artivm_enqueue_smart_ex(ARTIVM_Q_HR, msg, strlen(msg)+1,
+                                              ARTIVM_TRAFFIC_HR, 1);  // With IRQ
             
             if (ret == -2) {
                 // Timeout - blocking worked but FreeRTOS didn't consume fast enough
                 timeout_count++;
-            } else if (ret >= ARTISM_DYNAMIC_START_ID) {
+            } else if (ret >= ARTIVM_DYNAMIC_START_ID) {
                 // CRITICAL FAILURE: HR should NEVER use dynamic pool
                 printf("  ❌ CRITICAL: HR used dynamic block %d when queue full!\n", ret);
                 dynamic_on_full++;
@@ -2231,14 +2222,14 @@ int main(int argc, char *argv[]) {
         printf("Verifying: RT/HR use static only, HT/BE can borrow from dynamic.\n\n");
         
         // Reset all queues and dynamic pool
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             g_meta->queues[i].info.head = 0;
             g_meta->queues[i].info.tail = 0;
             g_meta->stats.rx_count[i] = 0;
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
         }
-        for (int w = 0; w < ARTISM_BITMAP_WORDS; w++) {
+        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
             g_meta->dynamic_bitmap[w] = 0;
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->dynamic_bitmap[w]) : "memory");
         }
@@ -2252,8 +2243,8 @@ int main(int argc, char *argv[]) {
         int total_sent[4] = {0, 0, 0, 0};
         
         const char *names[] = {"RT", "HR", "HT", "BE"};
-        int types[] = {ARTISM_TRAFFIC_RT, ARTISM_TRAFFIC_HR, 
-                       ARTISM_TRAFFIC_HT, ARTISM_TRAFFIC_BE};
+        int types[] = {ARTIVM_TRAFFIC_RT, ARTIVM_TRAFFIC_HR,
+                       ARTIVM_TRAFFIC_HT, ARTIVM_TRAFFIC_BE};
         
         // Expected static block ranges per queue
         int static_start[] = {0, 32, 64, 96};
@@ -2276,14 +2267,14 @@ int main(int argc, char *argv[]) {
                 char msg[64];
                 snprintf(msg, sizeof(msg), "%s_PKT_%03d", names[q], i);
                 
-                int ret = artism_enqueue_smart_ex(q, msg, strlen(msg)+1, 
+                int ret = artivm_enqueue_smart_ex(q, msg, strlen(msg)+1,
                                                   types[q], 0);
                 
                 if (ret >= 0) {
                     total_sent[q]++;
                     if (ret > results[q]) results[q] = ret;
                     
-                    if (ret >= ARTISM_DYNAMIC_START_ID) {
+                    if (ret >= ARTIVM_DYNAMIC_START_ID) {
                         dynamic_count[q]++;
                     } else {
                         static_count[q]++;
@@ -2303,7 +2294,7 @@ int main(int argc, char *argv[]) {
             }
             
             // Critical check: RT/HR should NEVER use dynamic
-            if ((q == ARTISM_Q_RT || q == ARTISM_Q_HR) && dynamic_count[q] > 0) {
+            if ((q == ARTIVM_Q_RT || q == ARTIVM_Q_HR) && dynamic_count[q] > 0) {
                 printf("  ❌ CRITICAL: %s used %d dynamic blocks (MUST be 0)!\n", 
                        names[q], dynamic_count[q]);
                 pass = 0;
@@ -2321,21 +2312,21 @@ int main(int argc, char *argv[]) {
         printf("\n[TEST-2] Forcing HT/BE to use dynamic pool...\n");
         printf("  Sending 50 more packets each (beyond static capacity of 32)...\n\n");
         
-        int ht_dynamic_before = dynamic_count[ARTISM_Q_HT];
-        int be_dynamic_before = dynamic_count[ARTISM_Q_BE];
+        int ht_dynamic_before = dynamic_count[ARTIVM_Q_HT];
+        int be_dynamic_before = dynamic_count[ARTIVM_Q_BE];
         
-        for (int q = ARTISM_Q_HT; q <= ARTISM_Q_BE; q++) {
+        for (int q = ARTIVM_Q_HT; q <= ARTIVM_Q_BE; q++) {
             for (int i = 0; i < 50; i++) {
                 char msg[64];
                 snprintf(msg, sizeof(msg), "%s_EXTRA_%03d", names[q], i);
                 
-                int ret = artism_enqueue_smart_ex(q, msg, strlen(msg)+1, 
+                int ret = artivm_enqueue_smart_ex(q, msg, strlen(msg)+1,
                                                   types[q], 0);
                 
                 if (ret >= 0) {
                     total_sent[q]++;
                     if (ret > results[q]) results[q] = ret;
-                    if (ret >= ARTISM_DYNAMIC_START_ID) {
+                    if (ret >= ARTIVM_DYNAMIC_START_ID) {
                         dynamic_count[q]++;
                     } else {
                         static_count[q]++;
@@ -2349,14 +2340,14 @@ int main(int argc, char *argv[]) {
             usleep(30000);
         }
         
-        int ht_dynamic_new = dynamic_count[ARTISM_Q_HT] - ht_dynamic_before;
-        int be_dynamic_new = dynamic_count[ARTISM_Q_BE] - be_dynamic_before;
+        int ht_dynamic_new = dynamic_count[ARTIVM_Q_HT] - ht_dynamic_before;
+        int be_dynamic_new = dynamic_count[ARTIVM_Q_BE] - be_dynamic_before;
         
         printf("  HT: Used %d additional dynamic blocks\n", ht_dynamic_new);
         printf("  BE: Used %d additional dynamic blocks\n", be_dynamic_new);
         
         // Verify HT/BE actually CAN use dynamic (confirms the mechanism works)
-        int ht_be_can_use_dynamic = (dynamic_count[ARTISM_Q_HT] > 0 || dynamic_count[ARTISM_Q_BE] > 0);
+        int ht_be_can_use_dynamic = (dynamic_count[ARTIVM_Q_HT] > 0 || dynamic_count[ARTIVM_Q_BE] > 0);
         
         // =====================================================================
         // STRICT Summary Table
@@ -2415,7 +2406,7 @@ int main(int argc, char *argv[]) {
         printf("Test Method: Multiple sampling intervals to catch timing issues.\n\n");
         
         // Reset all queues and stats
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             g_meta->queues[i].info.head = 0;
             g_meta->queues[i].info.tail = 0;
             g_meta->stats.rx_count[i] = 0;
@@ -2439,7 +2430,7 @@ int main(int argc, char *argv[]) {
             printf("  [Round %d] ", round + 1);
             
             // Reset rx_counts for this round
-            for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+            for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
                 g_meta->stats.rx_count[i] = 0;
                 __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
             }
@@ -2447,18 +2438,18 @@ int main(int argc, char *argv[]) {
             
             // Step 1: Fill HT and BE first (Layer 2 - low priority)
             for (int i = 0; i < 30; i++) {
-                artism_enqueue_smart_ex(ARTISM_Q_HT, "HT_LOW", 6, ARTISM_TRAFFIC_HT, 0);
-                artism_enqueue_smart_ex(ARTISM_Q_BE, "BE_LOW", 6, ARTISM_TRAFFIC_BE, 0);
+                artivm_enqueue_smart_ex(ARTIVM_Q_HT, "HT_LOW", 6, ARTIVM_TRAFFIC_HT, 0);
+                artivm_enqueue_smart_ex(ARTIVM_Q_BE, "BE_LOW", 6, ARTIVM_TRAFFIC_BE, 0);
             }
             
             // Step 2: Fill RT and HR (Layer 1 - high priority)
             for (int i = 0; i < 20; i++) {
-                artism_enqueue_smart_ex(ARTISM_Q_RT, "RT_HI", 5, ARTISM_TRAFFIC_RT, 0);
-                artism_enqueue_smart_ex(ARTISM_Q_HR, "HR_HI", 5, ARTISM_TRAFFIC_HR, 0);
+                artivm_enqueue_smart_ex(ARTIVM_Q_RT, "RT_HI", 5, ARTIVM_TRAFFIC_RT, 0);
+                artivm_enqueue_smart_ex(ARTIVM_Q_HR, "HR_HI", 5, ARTIVM_TRAFFIC_HR, 0);
             }
             
             // Flush caches
-            for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+            for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
                 __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
             }
             __asm__ volatile("dsb sy" ::: "memory");
@@ -2473,15 +2464,15 @@ int main(int argc, char *argv[]) {
                 usleep(1000);  // 1ms
                 
                 // Read all rx_counts
-                for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+                for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
                     __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
                 }
                 __asm__ volatile("dsb sy" ::: "memory");
                 
-                uint32_t rx_rt = g_meta->stats.rx_count[ARTISM_Q_RT];
-                uint32_t rx_hr = g_meta->stats.rx_count[ARTISM_Q_HR];
-                uint32_t rx_ht = g_meta->stats.rx_count[ARTISM_Q_HT];
-                uint32_t rx_be = g_meta->stats.rx_count[ARTISM_Q_BE];
+                uint32_t rx_rt = g_meta->stats.rx_count[ARTIVM_Q_RT];
+                uint32_t rx_hr = g_meta->stats.rx_count[ARTIVM_Q_HR];
+                uint32_t rx_ht = g_meta->stats.rx_count[ARTIVM_Q_HT];
+                uint32_t rx_be = g_meta->stats.rx_count[ARTIVM_Q_BE];
                 
                 total_samples++;
                 
@@ -2498,15 +2489,15 @@ int main(int argc, char *argv[]) {
             usleep(50000);
             
             // Read final stats
-            for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+            for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
                 __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
             }
             __asm__ volatile("dsb sy" ::: "memory");
             
-            uint32_t final_rt = g_meta->stats.rx_count[ARTISM_Q_RT];
-            uint32_t final_hr = g_meta->stats.rx_count[ARTISM_Q_HR];
-            uint32_t final_ht = g_meta->stats.rx_count[ARTISM_Q_HT];
-            uint32_t final_be = g_meta->stats.rx_count[ARTISM_Q_BE];
+            uint32_t final_rt = g_meta->stats.rx_count[ARTIVM_Q_RT];
+            uint32_t final_hr = g_meta->stats.rx_count[ARTIVM_Q_HR];
+            uint32_t final_ht = g_meta->stats.rx_count[ARTIVM_Q_HT];
+            uint32_t final_be = g_meta->stats.rx_count[ARTIVM_Q_BE];
             
             if (round_violations == 0) {
                 printf("✓ PASS (RT=%u HR=%u HT=%u BE=%u)\n", 
@@ -2526,7 +2517,7 @@ int main(int argc, char *argv[]) {
         printf("  Verifying HT/BE are eventually served when RT/HR drain...\n\n");
         
         // Reset
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             g_meta->queues[i].info.head = 0;
             g_meta->queues[i].info.tail = 0;
             g_meta->stats.rx_count[i] = 0;
@@ -2537,10 +2528,10 @@ int main(int argc, char *argv[]) {
         
         // Fill all queues
         for (int i = 0; i < 20; i++) {
-            artism_enqueue_smart_ex(ARTISM_Q_RT, "RT_STARV", 8, ARTISM_TRAFFIC_RT, 0);
-            artism_enqueue_smart_ex(ARTISM_Q_HR, "HR_STARV", 8, ARTISM_TRAFFIC_HR, 0);
-            artism_enqueue_smart_ex(ARTISM_Q_HT, "HT_STARV", 8, ARTISM_TRAFFIC_HT, 0);
-            artism_enqueue_smart_ex(ARTISM_Q_BE, "BE_STARV", 8, ARTISM_TRAFFIC_BE, 0);
+            artivm_enqueue_smart_ex(ARTIVM_Q_RT, "RT_STARV", 8, ARTIVM_TRAFFIC_RT, 0);
+            artivm_enqueue_smart_ex(ARTIVM_Q_HR, "HR_STARV", 8, ARTIVM_TRAFFIC_HR, 0);
+            artivm_enqueue_smart_ex(ARTIVM_Q_HT, "HT_STARV", 8, ARTIVM_TRAFFIC_HT, 0);
+            artivm_enqueue_smart_ex(ARTIVM_Q_BE, "BE_STARV", 8, ARTIVM_TRAFFIC_BE, 0);
         }
         
         // Trigger and wait for complete processing
@@ -2549,15 +2540,15 @@ int main(int argc, char *argv[]) {
         usleep(100000);  // 100ms - should be enough to process all
         
         // Check all queues were processed
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
         }
         __asm__ volatile("dsb sy" ::: "memory");
         
-        uint32_t rx_rt = g_meta->stats.rx_count[ARTISM_Q_RT];
-        uint32_t rx_hr = g_meta->stats.rx_count[ARTISM_Q_HR];
-        uint32_t rx_ht = g_meta->stats.rx_count[ARTISM_Q_HT];
-        uint32_t rx_be = g_meta->stats.rx_count[ARTISM_Q_BE];
+        uint32_t rx_rt = g_meta->stats.rx_count[ARTIVM_Q_RT];
+        uint32_t rx_hr = g_meta->stats.rx_count[ARTIVM_Q_HR];
+        uint32_t rx_ht = g_meta->stats.rx_count[ARTIVM_Q_HT];
+        uint32_t rx_be = g_meta->stats.rx_count[ARTIVM_Q_BE];
         
         printf("  Final rx_count: RT=%u, HR=%u, HT=%u, BE=%u\n", rx_rt, rx_hr, rx_ht, rx_be);
         
@@ -2615,7 +2606,7 @@ int main(int argc, char *argv[]) {
         usleep(100000);  // 100ms for FreeRTOS to process reset
         
         // Read initial weights - verify expected default values
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.curr_weight[i]) : "memory");
             __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.max_weight_seen[i]) : "memory");
             __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.deadline_miss[i]) : "memory");
@@ -2632,7 +2623,7 @@ int main(int argc, char *argv[]) {
         uint32_t expected_weights[] = {400, 300, 200, 100};
         const char *qnames[] = {"RT(Q0)", "HR(Q1)", "HT(Q2)", "BE(Q3)"};
         
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             init_weights[i] = g_meta->stats.curr_weight[i];
             
             // Allow some tolerance (within 20% of expected)
@@ -2665,7 +2656,7 @@ int main(int argc, char *argv[]) {
         printf("  Generating sustained high load to trigger DVR increase...\n\n");
         
         // Reset deadline counters
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             g_meta->stats.deadline_miss[i] = 0;
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.deadline_miss[i]) : "memory");
         }
@@ -2692,13 +2683,13 @@ int main(int argc, char *argv[]) {
             // Send 3 RT packets (Layer 1 absolute priority preempts HT)
             for (int r = 0; r < 3; r++) {
                 snprintf(msg, sizeof(msg), "EWMA_RT_%d", ewma_cycle);
-                if (artism_enqueue_smart_ex(ARTISM_Q_RT, msg, 64, ARTISM_TRAFFIC_RT, 0) >= 0)
+                if (artivm_enqueue_smart_ex(ARTIVM_Q_RT, msg, 64, ARTIVM_TRAFFIC_RT, 0) >= 0)
                     total_rt_sent++;
             }
             
             // Send 1 HT packet (will be delayed by RT processing)
             snprintf(msg, sizeof(msg), "EWMA_HT_%d", ewma_cycle);
-            if (artism_enqueue_smart_ex(ARTISM_Q_HT, msg, 64, ARTISM_TRAFFIC_HT, 0) >= 0)
+            if (artivm_enqueue_smart_ex(ARTIVM_Q_HT, msg, 64, ARTIVM_TRAFFIC_HT, 0) >= 0)
                 total_sent++;
             
             if (ewma_cycle % 50 == 0) {
@@ -2721,7 +2712,7 @@ int main(int argc, char *argv[]) {
         usleep(300000);  // 300ms
         
         // Read deadline violation counters
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.deadline_miss[i]) : "memory");
             __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.curr_weight[i]) : "memory");
             __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.max_weight_seen[i]) : "memory");
@@ -2730,7 +2721,7 @@ int main(int argc, char *argv[]) {
         
         printf("\n  Deadline Violations (after test):\n");
         uint32_t total_violations = 0;
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             printf("    %s: %u violations\n", qnames[i], g_meta->stats.deadline_miss[i]);
             total_violations += g_meta->stats.deadline_miss[i];
         }
@@ -2745,7 +2736,7 @@ int main(int argc, char *argv[]) {
         int weight_changed = 0;
         int max_increased = 0;
         
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             uint32_t curr = g_meta->stats.curr_weight[i];
             uint32_t max_seen = g_meta->stats.max_weight_seen[i];
             
@@ -2807,12 +2798,12 @@ int main(int argc, char *argv[]) {
         printf("[TEST-1] Bitmap Allocation Correctness\n");
         
         // Reset all queues and dynamic pool
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             g_meta->queues[i].info.head = 0;
             g_meta->queues[i].info.tail = 0;
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
         }
-        for (int w = 0; w < ARTISM_BITMAP_WORDS; w++) {
+        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
             g_meta->dynamic_bitmap[w] = 0;
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->dynamic_bitmap[w]) : "memory");
         }
@@ -2846,8 +2837,8 @@ int main(int argc, char *argv[]) {
             }
             
             // Use HT queue (can access both static and dynamic pools)
-            int ret = artism_enqueue_smart_ex(ARTISM_Q_HT, msg, strlen(msg)+1, 
-                                              ARTISM_TRAFFIC_HT, 0);
+            int ret = artivm_enqueue_smart_ex(ARTIVM_Q_HT, msg, strlen(msg)+1,
+                                              ARTIVM_TRAFFIC_HT, 0);
             
             if (ret >= 0 && ret < 256) {
                 // Check for duplicate allocation
@@ -2858,7 +2849,7 @@ int main(int argc, char *argv[]) {
                 }
                 block_allocated[ret] = 1;
                 
-                if (ret >= ARTISM_DYNAMIC_START_ID) {
+                if (ret >= ARTIVM_DYNAMIC_START_ID) {
                     dynamic_count++;
                 } else {
                     static_count++;
@@ -2887,13 +2878,13 @@ int main(int argc, char *argv[]) {
         printf("\n[TEST-2] Bitmap State Verification\n");
         
         __asm__ volatile("dsb sy" ::: "memory");
-        for (int w = 0; w < ARTISM_BITMAP_WORDS; w++) {
+        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
             __asm__ volatile("dc civac, %0" :: "r" (&g_meta->dynamic_bitmap[w]) : "memory");
         }
         __asm__ volatile("dsb sy" ::: "memory");
         
         int bits_set = 0;
-        for (int w = 0; w < ARTISM_BITMAP_WORDS; w++) {
+        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
             bits_set += __builtin_popcountll(g_meta->dynamic_bitmap[w]);
         }
         
@@ -2919,13 +2910,13 @@ int main(int argc, char *argv[]) {
         
         // Read bitmap again
         __asm__ volatile("dsb sy" ::: "memory");
-        for (int w = 0; w < ARTISM_BITMAP_WORDS; w++) {
+        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
             __asm__ volatile("dc civac, %0" :: "r" (&g_meta->dynamic_bitmap[w]) : "memory");
         }
         __asm__ volatile("dsb sy" ::: "memory");
         
         int bits_after_free = 0;
-        for (int w = 0; w < ARTISM_BITMAP_WORDS; w++) {
+        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
             bits_after_free += __builtin_popcountll(g_meta->dynamic_bitmap[w]);
         }
         
@@ -2947,8 +2938,8 @@ int main(int argc, char *argv[]) {
             char msg[64];
             snprintf(msg, sizeof(msg), "REALLOC_%03d", i);
             
-            int ret = artism_enqueue_smart_ex(ARTISM_Q_HT, msg, strlen(msg)+1, 
-                                              ARTISM_TRAFFIC_HT, 0);
+            int ret = artivm_enqueue_smart_ex(ARTIVM_Q_HT, msg, strlen(msg)+1,
+                                              ARTIVM_TRAFFIC_HT, 0);
             if (ret >= 0 && ret < 256) {
                 if (block_allocated[ret]) {
                     printf("  ❌ REALLOC DUPLICATE: Block %d at iteration %d\n", ret, i);
@@ -2968,9 +2959,9 @@ int main(int argc, char *argv[]) {
         printf("\n[TEST-4] Cross-VM Safety Analysis\n");
         printf("  Note: True multi-threaded concurrency cannot be tested in single process.\n");
         printf("  CAS-based safety is verified by:\n");
-        printf("    1. Code inspection: artism_alloc_dynamic() uses __atomic_compare_exchange_n\n");
+        printf("    1. Code inspection: artivm_alloc_dynamic() uses __atomic_compare_exchange_n\n");
         printf("    2. No duplicates in serial rapid allocation (verified above)\n");
-        printf("    3. FreeRTOS dequeue uses matching CAS for free (artism_free_dynamic)\n");
+        printf("    3. FreeRTOS dequeue uses matching CAS for free (artivm_free_dynamic)\n");
         printf("  For full validation: Run simultaneous loads from Linux+FreeRTOS.\n");
         
         // =====================================================================
@@ -2999,7 +2990,7 @@ int main(int argc, char *argv[]) {
     // ========================================================================
     if (argc > 1 && strcmp(argv[1], "bench") == 0) {
         printf("╔═══════════════════════════════════════════════════════════════╗\n");
-        printf("║           ARTISM Performance Benchmark (4-Queue)             ║\n");
+        printf("║           ARTIVM Performance Benchmark (4-Queue)             ║\n");
         printf("╚═══════════════════════════════════════════════════════════════╝\n\n");
         
         // Get timer info
@@ -3009,7 +3000,7 @@ int main(int argc, char *argv[]) {
         
         // Reset all stats
         printf("[Reset] Clearing all counters...\n");
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             g_meta->queues[i].info.head = 0;
             g_meta->queues[i].info.tail = 0;
             g_meta->stats.rx_count[i] = 0;
@@ -3017,7 +3008,7 @@ int main(int argc, char *argv[]) {
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->queues[i].info) : "memory");
             __asm__ volatile("dc cvac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
         }
-        for (int w = 0; w < ARTISM_BITMAP_WORDS; w++) {
+        for (int w = 0; w < ARTIVM_BITMAP_WORDS; w++) {
             g_meta->dynamic_bitmap[w] = 0;
         }
         __asm__ volatile("dsb sy" ::: "memory");
@@ -3030,8 +3021,8 @@ int main(int argc, char *argv[]) {
         printf("═══════════════════════════════════════════════════════════════\n");
         
         const char *queue_names[] = {"RT", "HR", "HT", "BE"};
-        int queue_types[] = {ARTISM_TRAFFIC_RT, ARTISM_TRAFFIC_HR, 
-                            ARTISM_TRAFFIC_HT, ARTISM_TRAFFIC_BE};
+        int queue_types[] = {ARTIVM_TRAFFIC_RT, ARTIVM_TRAFFIC_HR,
+                            ARTIVM_TRAFFIC_HT, ARTIVM_TRAFFIC_BE};
         
         for (int q = 0; q < 4; q++) {
             // Reset queue
@@ -3047,7 +3038,7 @@ int main(int argc, char *argv[]) {
             uint64_t start = get_cntpct();
             
             for (int i = 0; i < count; i++) {
-                artism_enqueue_smart_ex(q, msg, 32, queue_types[q], 0);
+                artivm_enqueue_smart_ex(q, msg, 32, queue_types[q], 0);
             }
             
             uint64_t end = get_cntpct();
@@ -3072,7 +3063,7 @@ int main(int argc, char *argv[]) {
         printf("═══════════════════════════════════════════════════════════════\n");
         
         // Reset all
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             g_meta->queues[i].info.head = 0;
             g_meta->queues[i].info.tail = 0;
             g_meta->stats.rx_count[i] = 0;
@@ -3087,16 +3078,16 @@ int main(int argc, char *argv[]) {
         
         for (int i = 0; i < total_pkts / 4; i++) {
             snprintf(msg, sizeof(msg), "MIX_RT_%d", i);
-            artism_enqueue_smart_ex(ARTISM_Q_RT, msg, 32, ARTISM_TRAFFIC_RT, 0);
+            artivm_enqueue_smart_ex(ARTIVM_Q_RT, msg, 32, ARTIVM_TRAFFIC_RT, 0);
             
             snprintf(msg, sizeof(msg), "MIX_HR_%d", i);
-            artism_enqueue_smart_ex(ARTISM_Q_HR, msg, 32, ARTISM_TRAFFIC_HR, 0);
+            artivm_enqueue_smart_ex(ARTIVM_Q_HR, msg, 32, ARTIVM_TRAFFIC_HR, 0);
             
             snprintf(msg, sizeof(msg), "MIX_HT_%d", i);
-            artism_enqueue_smart_ex(ARTISM_Q_HT, msg, 32, ARTISM_TRAFFIC_HT, 0);
+            artivm_enqueue_smart_ex(ARTIVM_Q_HT, msg, 32, ARTIVM_TRAFFIC_HT, 0);
             
             snprintf(msg, sizeof(msg), "MIX_BE_%d", i);
-            artism_enqueue_smart_ex(ARTISM_Q_BE, msg, 32, ARTISM_TRAFFIC_BE, 0);
+            artivm_enqueue_smart_ex(ARTIVM_Q_BE, msg, 32, ARTIVM_TRAFFIC_BE, 0);
             
             // Trigger periodically
             if (i % 100 == 0) {
@@ -3119,7 +3110,7 @@ int main(int argc, char *argv[]) {
         usleep(100000);
         
         // Read final stats
-        for (int i = 0; i < ARTISM_NUM_QUEUES; i++) {
+        for (int i = 0; i < ARTIVM_NUM_QUEUES; i++) {
             __asm__ volatile("dc civac, %0" :: "r" (&g_meta->stats.rx_count[i]) : "memory");
         }
         __asm__ volatile("dsb sy" ::: "memory");
@@ -3150,7 +3141,7 @@ int main(int argc, char *argv[]) {
     // ========================================================================
     if (argc == 1 || (argc > 1 && strcmp(argv[1], "help") == 0)) {
         printf("╔═══════════════════════════════════════════════════════════════╗\n");
-        printf("║           ARTISM Driver - Available Commands                 ║\n");
+        printf("║           ARTIVM Driver - Available Commands                 ║\n");
         printf("╚═══════════════════════════════════════════════════════════════╝\n");
         printf("\n[Architecture Tests]\n");
         printf("  test_rt        - RT overwrite verification (static pool only)\n");

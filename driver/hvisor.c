@@ -7,7 +7,7 @@
 #include <linux/slab.h>
 // #include <asm/io.h>
 #include "hvisor.h"
-#include "artism_layout.h"
+#include "artivm_layout.h"
 #include "zone_config.h"
 #include <asm/cacheflush.h>
 #include <linux/gfp.h>
@@ -928,7 +928,7 @@ static int hvisor_shm_signal(shm_args_t __user *arg) {
         return -EFAULT;
     }
 
-    ret = hvisor_call(HVISOR_SHM_SIGNAL, shm_signal_info.target_zone_id, 
+    ret = hvisor_call(HVISOR_HC_SHM_SIGNAL, shm_signal_info.target_zone_id,
         shm_signal_info.service_id);
     if (ret < 0) {
         pr_info("hvisor: failed to do shm signal\n");
@@ -1040,22 +1040,22 @@ static int hvisor_map(struct file *filp, struct vm_area_struct *vma) {
         
         unsigned long phys_addr = vma->vm_pgoff << PAGE_SHIFT;
         /*
-         * ARTISM shares Normal RAM with FreeRTOS. On arm64 pgprot_noncached()
+         * ARTIVM shares Normal RAM with FreeRTOS. On arm64 pgprot_noncached()
          * selects Device-nGnRnE, which breaks coherency with the cached peer.
-         * Match the full mapping: legacy HyperAMP overlaps its first two pages.
+         * RTISM maps smaller queues at the same base and keeps device attributes.
          */
-        bool artism_ram = IS_ENABLED(CONFIG_ARM64) &&
-                          phys_addr == ARTISM_SHM_BASE_PADDR &&
-                          size == ARTISM_TOTAL_SIZE;
+        bool artivm_ram = IS_ENABLED(CONFIG_ARM64) &&
+                          phys_addr == ARTIVM_SHM_BASE_PADDR &&
+                          size == ARTIVM_TOTAL_SIZE;
 
-        if (!artism_ram && phys_addr >= 0xDE000000UL &&
+        if (!artivm_ram && phys_addr >= 0xDE000000UL &&
             phys_addr < 0xDE500000UL) {
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
-            pr_info("HyperAMP shared memory mapped at PA %#lx with uncached protection (size: %#lx)\n",
+            pr_info("Shared memory mapped at PA %#lx with uncached protection (size: %#lx)\n",
                     phys_addr, size);
-        } else if (phys_addr == 0x6e410000UL) {
+        } else if (phys_addr == ARTIVM_CTRL_PA) {
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
-            pr_info("HyperAMP MMIO control region mapped at PA %#lx with uncached protection\n", phys_addr);
+            pr_info("ARTIVM doorbell mapped at PA %#lx with uncached protection\n", phys_addr);
         }
         
         err = remap_pfn_range(vma, vma->vm_start, vma->vm_pgoff, size,
