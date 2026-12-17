@@ -159,18 +159,6 @@ typedef struct shm_args shm_args_t;
         goto err_out;                                                          \
     }
 
-typedef unsigned long long my_u_int64_t; 
-
-// void *my_read_file(char *filename, my_u_int64_t *filesize);
 char *open_json_file(const char *json_config_path);
 
-// for shm
-struct Payload {
-    my_u_int64_t msg_data[0];
-    /* 消息本体：负载放置在共享内存中 */
-};
-
-// int general_safe_service_request(struct Client *amp_client, struct Msg *msg,
-//                                  uint32_t service_id, uint8_t *data,
-//                                  uint32_t data_size, char *output_path);
 #endif /* __HVISOR_H */
