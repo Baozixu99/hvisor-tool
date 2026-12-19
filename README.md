@@ -34,6 +34,8 @@ make all ARCH=arm64 LOG=LOG_WARN KDIR=~/linux
 
 On arm64, `output/` contains `hvisor`, `hvisor.ko`, `artivm_test` and `rtism_test`. Both clients use the same module. Match the client to the FreeRTOS firmware. Stop Zone 1 and clear the overlapping queues before switching protocols.
 
+For ARTIVM deadline measurements pair this sender with a FreeRTOS receiver that understands `ARTIVM_DESC_TIMED` (SDK commit `ac858802` or later). The sender writes a CNTVCT sample per queue slot at shared offset `0x1000` before advancing `head`. The receiver counts ordinary packets without a valid sample in `untimed_count` and excludes them from deadline and EWMA feedback. Check `artivm_test logc` for exclusions. Linux RTT measures a separate interval ending at the matching ACK. See the [shared layout](tools/include/artivm_shared_memory.h).
+
 Set `IVC=y` to add `ivc.ko` and `ivc_demo`, or `RPMSG=y` to add `rpmsg_demo`. After building, run `make tftp TFTP_DIR=/path/to/tftp` with the same options to copy only the selected artifacts.
 
 ## Usage Steps

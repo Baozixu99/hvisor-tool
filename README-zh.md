@@ -34,6 +34,8 @@ make all ARCH=arm64 LOG=LOG_WARN KDIR=~/linux
 
 在飞腾派上使用 `ARCH=arm64` 时，`output/` 默认包含 `hvisor`、`hvisor.ko`、`artivm_test` 和 `rtism_test`。前两项管理 Zone，后两项分别配合 FreeRTOS 的 ARTIVM 和 RTISM 固件。两个测试都只需加载 `hvisor.ko`。切换协议前先关闭 Zone 1 并清理重叠的队列区。
 
+测 ARTIVM 超期时，配合支持 `ARTIVM_DESC_TIMED` 的 FreeRTOS 固件（SDK `ac858802` 起）。发送端在推进 `head` 前，将 CNTVCT 读数写入[共享区](tools/include/artivm_shared_memory.h)偏移 `0x1000` 起的对应队列槽位。接收端将缺少有效时间戳的普通消息计入 `untimed_count`，排除在超期和 EWMA 反馈之外。`artivm_test logc` 会提示被排除的数量。Linux RTT 另按本地发送到匹配应答计时。
+
 可选参数 `IVC=y` 额外构建 `ivc.ko`、`ivc_demo`，`RPMSG=y` 额外构建 `rpmsg_demo`。构建后使用相同选项执行 `make tftp TFTP_DIR=/path/to/tftp`，仅复制选定产物。
 
 ## 使用步骤
