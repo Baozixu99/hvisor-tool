@@ -179,7 +179,7 @@ static uint16_t artivm_next_static(const volatile ArtivmQueue *q, int prio,
 //   BE: Static Pool first → Borrow from Dynamic Pool → Drop if both full
 // ----------------------------------------------------------------------------
 int artivm_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger_irq) {
-    if (prio >= ARTIVM_NUM_QUEUES) return -1;
+    if (prio < 0 || prio >= ARTIVM_NUM_QUEUES || !data || len <= 0) return -1;
     if (len > ARTIVM_BLOCK_SIZE) {
         printf("[ARTIVM] Error: Data too large for block (%d > %d)\n", len, ARTIVM_BLOCK_SIZE);
         return -1;
