@@ -302,10 +302,13 @@ int artivm_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
     q->descs[head].type = type;
     q->descs[head].flags = (block_id >= ARTIVM_DYNAMIC_START_ID) ? 1 : 0; // IsDynamic
     
-    // [CACHE FIX] Clean descriptor to ensure FreeRTOS sees it
+    // Six-byte descriptors at offsets 60 and 62 straddle two cache lines.
+    // Both must be visible before publishing head, including len and flags.
     __asm__ volatile("dsb sy" ::: "memory");
     uint64_t desc_addr = (uint64_t)&q->descs[head];
     __asm__ volatile("dc cvac, %0" :: "r" (desc_addr) : "memory");
+    if ((desc_addr & 63) + sizeof(EntryDesc) > 64)
+        __asm__ volatile("dc cvac, %0" :: "r" (&q->descs[head].flags) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
     
     // Commit Head
