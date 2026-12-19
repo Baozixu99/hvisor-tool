@@ -57,12 +57,14 @@ typedef struct {
 
 // Each queue has 30 static blocks and a separate ring of 64 descriptors.
 #define ARTIVM_DESC_PER_Q   64
+#define ARTIVM_DESC_DYNAMIC 0x01U
+#define ARTIVM_DESC_TIMED   0x04U  // published_ticks[queue][slot] is valid
 
 typedef struct {
     volatile uint16_t block_id; // 0-239 (0xFFFF = Invalid)
     uint16_t len;               // Data length
     uint8_t  type;              // Traffic Type
-    uint8_t  flags;             // Bit 0: Is_Dynamic
+    uint8_t  flags;             // ARTIVM_DESC_* bits
 } EntryDesc;
 
 typedef struct {
@@ -99,7 +101,8 @@ typedef struct {
     // Reset request flag: Linux sets to 1, FreeRTOS clears after reset
     volatile uint32_t reset_weights_request;
     
-    uint32_t _padding[9]; // Pad to align struct size to cache line multiple
+    volatile uint32_t untimed_count[ARTIVM_NUM_QUEUES]; // Excluded from feedback
+    uint32_t _padding[5];
 } __attribute__((aligned(64))) ArtivmDebugStats;
 
 // 4. Global Manager (Metadata Region)
@@ -164,12 +167,20 @@ typedef struct {
 #define ARTIVM_META_SIZE        0x4000
 #define ARTIVM_DATA_OFFSET      ARTIVM_META_SIZE
 
+// Producer-owned CNTVCT samples in the reserved area. The descriptor and
+// its timestamp have the same lifetime, independent of payload block reuse.
+typedef uint64_t ArtivmPublishTicks[ARTIVM_NUM_QUEUES][ARTIVM_DESC_PER_Q];
+
 typedef struct {
     ArtivmMeta meta;
-    uint8_t reserved[ARTIVM_META_SIZE - sizeof(ArtivmMeta)];
+    volatile ArtivmPublishTicks published_ticks;
+    uint8_t reserved[ARTIVM_META_SIZE - sizeof(ArtivmMeta) - sizeof(ArtivmPublishTicks)];
     ArtivmBlock blocks[];
 } ArtivmSharedLayout;
 
+_Static_assert(sizeof(EntryDesc) == 6, "ARTIVM descriptor stride");
+_Static_assert(offsetof(ArtivmSharedLayout, published_ticks) == 0x1000, "ARTIVM timestamp offset");
+_Static_assert(offsetof(ArtivmDebugStats, untimed_count) == 100, "ARTIVM untimed offset");
 _Static_assert(sizeof(ArtivmMeta) == 4096, "ARTIVM metadata size");
 _Static_assert(sizeof(ArtivmQueue) == 448, "ARTIVM queue size");
 _Static_assert(offsetof(ArtivmMeta, queues) == 64, "ARTIVM queue offset");

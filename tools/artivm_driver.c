@@ -300,11 +300,15 @@ int artivm_enqueue_smart_ex(int prio, void *data, int len, int type, int trigger
     q->descs[head].block_id = block_id;
     q->descs[head].len = len;
     q->descs[head].type = type;
-    q->descs[head].flags = (block_id >= ARTIVM_DYNAMIC_START_ID) ? 1 : 0; // IsDynamic
+    q->descs[head].flags = ARTIVM_DESC_TIMED |
+        (block_id >= ARTIVM_DYNAMIC_START_ID ? ARTIVM_DESC_DYNAMIC : 0);
+    volatile uint64_t *published = &g_artivm_shm->published_ticks[prio][head];
+    *published = get_cntpct();  // Shared CNTVCT_EL0, sampled after the payload clean
     
     // Six-byte descriptors at offsets 60 and 62 straddle two cache lines.
     // Both must be visible before publishing head, including len and flags.
     __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dc cvac, %0" :: "r" (published) : "memory");
     uint64_t desc_addr = (uint64_t)&q->descs[head];
     __asm__ volatile("dc cvac, %0" :: "r" (desc_addr) : "memory");
     if ((desc_addr & 63) + sizeof(EntryDesc) > 64)
@@ -432,7 +436,9 @@ static int check_pool_burst(int prio, unsigned offered) {
             }
             uint32_t seq;
             memcpy(&seq, g_data_region + id * ARTIVM_BLOCK_SIZE + sizeof(seq), sizeof(seq));
-            if (seq != sent - expected + i + 1 || d->flags != (id >= ARTIVM_DYNAMIC_START_ID))
+            unsigned flags = ARTIVM_DESC_TIMED |
+                (id >= ARTIVM_DYNAMIC_START_ID ? ARTIVM_DESC_DYNAMIC : 0);
+            if (seq != sent - expected + i + 1 || d->flags != flags)
                 ++errors;
         }
         unsigned bits = 0;
@@ -670,6 +676,9 @@ int main(int argc, char *argv[]) {
                    g_meta->stats.block_count[i],
                    g_meta->stats.curr_weight[i],
                    g_meta->stats.max_weight_seen[i]);
+            if (g_meta->stats.untimed_count[i])
+                fprintf(stderr, "[ARTIVM] Q%d packets excluded from timing: %u\n",
+                        i, g_meta->stats.untimed_count[i]);
         }
         printf("--------------------------------------------------\n");
     }
